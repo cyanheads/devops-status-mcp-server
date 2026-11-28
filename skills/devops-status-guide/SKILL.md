@@ -4,7 +4,7 @@ description: Gates and identifier chains for the devops_* tools. Covers what a v
 license: Apache-2.0
 metadata:
   author: cyanheads
-  version: "1.2"
+  version: "1.3"
 ---
 
 ## Scope
@@ -32,7 +32,7 @@ metadata:
 3. **Confirm reach before reporting absence.** A history proves nothing about dates older than its oldest record. Check History reach below before saying a vendor had no incident on a date. Where no archive is read, a `since` earlier than the oldest record the feed returned, or an `until` without `since`, gets a `notice` naming the date the feed starts. `redis-cloud` and the `datadog` slugs carry their page's whole history: they name that date only when an empty range ends before it, and their status page shows nothing older. On a Statuspage vendor at its 50-record ceiling, the `notice` says whether `since` reaches past it. A Statuspage page that publishes no archive says so in `notice` instead, with no date. An `incidentio` slug called without `since` lists the last 90 days, and `notice` says so when the page publishes older incidents. A `since` read that stops short, whether on an archive or an `incidentio` page, reports the date it reached in `notice`, including when its 30-second limit passed.
 4. **Convert dates to UTC days.** `since` and `until` are UTC dates compared with each record's start (`scheduled_for`, else the earlier of `started_at` and `created_at`), and vendor timestamps carry their own offsets (Slack and Twilio publish local ones such as `-07:00`). For a day in the user's zone, query a day either side and filter on the timestamps.
 5. **Read severity from the text where the feed has none.** `azure` and `azure-devops` rate every incident `minor`. The `azure-devops` overall description can read "Service maintenance is in effect" while its open item is a fault, so read the item. `gcp` maps Google's low, medium, and high to `minor`, `major`, and `critical`.
-6. **Separate upcoming maintenance from history.** `filter: "scheduled"` returns completed windows too on Statuspage (which can keep years of them), the `incidentio` slugs, `redis-cloud`, and the `datadog` slugs. Check each window's `status` and `scheduled_for` against the deploy time, or read `scheduled_maintenances` from a detailed status check, which lists only current and upcoming windows. `aws`, `gcp`, `azure`, `azure-devops`, and `slack` publish no windows, so their silence says nothing about planned work.
+6. **Separate upcoming maintenance from history.** `filter: "scheduled"` returns completed windows too on Statuspage (50 at most, the most recent by start; `maintenanceCeiling` marks a full list, and its `notice` names the earliest window returned), the `incidentio` slugs, `redis-cloud`, and the `datadog` slugs. Check each window's `status` and `scheduled_for` against the deploy time, or read `scheduled_maintenances` from a detailed status check, which lists only current and upcoming windows. `aws`, `gcp`, `azure`, `azure-devops`, and `slack` publish no windows, so their silence says nothing about planned work.
 7. **Don't poll faster than the cache.** Status reads are cached across all callers, 60 s unless the deployment sets another TTL; a sooner re-check returns the same snapshot with `cached: true`, and `checked_at` is the time of the check, not of the fetch.
 8. **A probe row rejected before any query is no answer.** A `devops_check_dns` row whose `error` comes with empty `resolver_results` was never sent to a resolver, so it says nothing about what the name resolves to; with resolver results, `error` is a real outcome, such as NXDOMAIN at every resolver.
 9. **Treat playbooks as guidance.** `devops_suggest_action` returns fixed text chosen by the vendor's category and keywords in the context passed; it holds no facts about this incident. Its pre-filled calls from the status tools never set `your_domain`; add it to get the DNS and certificate follow-ups.
@@ -41,7 +41,7 @@ metadata:
 
 | Backend | Incidents returned | Archive read by `since` | Maintenance windows |
 |:--|:--|:--|:--|
-| Statuspage | the newest 50, under a week on a busy page | quarterly, up to 24 months back, title and final update only; some pages publish none, and `sendgrid` reads none | yes, completed ones included |
+| Statuspage | the newest 50, under a week on a busy page | quarterly, up to 24 months back, title and final update only; some pages publish none, and `sendgrid` reads none | yes, completed ones included, the 50 most recent by start (`maintenanceCeiling` marks a full list) |
 | the `incidentio` slugs | the last 90 days | the page's incident list by calendar quarter, up to 24 months back, full records | yes, completed included |
 | `slack` | a recent window | none | none |
 | `gcp`, `azure-devops` | a rolling recent window, resolved kept | none | none |
@@ -55,9 +55,9 @@ Where no archive is read, the oldest record returned is the reach, and the vendo
 
 ## Workflows
 
-**Deploy gate.** `devops_watch_stack` or `devops_status_check` over the user's vendors, gates 1 and 2 on every row, a detailed check with `component_filter` on the components the deploy touches, `devops_get_incidents` with `filter: "active"` and `match` on one component at a time for the timeline, then gate 6 for windows inside the deploy time.
+**Deploy gate.** `devops_watch_stack` or `devops_status_check` over the user's vendors, gates 1 and 2 on every row, a detailed check with `component_filter` on the components the deploy touches, `devops_get_incidents` with `filter: "active"`, `match` on one component at a time, and `updates: "all"` for the timeline (the default returns only each incident's newest update, and `update_count` says how many it left out), then gate 6 for windows inside the deploy time.
 
-**Postmortem.** `devops_get_incidents` with `filter: "resolved"` (or `"all"` to include maintenance) and `since`/`until` padded per gate 4, then gate 3. Records with `source: "history"` carry one final update, no components, and a null `duration_minutes`: subtract `created_at` from `resolved_at` (minute precision), match them on title words, and open `shortlink` for the full timeline.
+**Postmortem.** `devops_get_incidents` with `filter: "resolved"` (or `"all"` to include maintenance), `since`/`until` padded per gate 4, and `updates: "all"` for each incident's timeline (pair it with a smaller `limit`, default 10, and page with `nextOffset`), then gate 3. Records with `source: "history"` carry one final update, no components, and a null `duration_minutes`: subtract `created_at` from `resolved_at` (minute precision), match them on title words, and open `shortlink` for the full timeline.
 
 **Region scoping.** A region lives in a different field on each backend:
 

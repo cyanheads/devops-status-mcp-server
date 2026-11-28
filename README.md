@@ -37,7 +37,7 @@ Status pages for 71 vendors — AWS, Google Cloud, Azure, Slack, and more — in
 |:-----|:------------|
 | `devops_list_vendors` | List vendors in the built-in registry, optionally filtered by name or category. Returns slug, display name, category, and status page URL. |
 | `devops_status_check` | Check the current health status for one or more vendors. Returns per-vendor indicator (`none` / `minor` / `major` / `critical` / `maintenance`), degraded components, and active incident summaries. |
-| `devops_get_incidents` | Fetch incident history for a vendor — active, resolved, or scheduled maintenance. Returns the full incident timeline with per-update bodies and affected components. |
+| `devops_get_incidents` | Fetch incident history for a vendor — active, resolved, or scheduled maintenance. Returns each incident's newest update, update count, and affected components; `updates: "all"` returns the full timeline with per-update bodies. |
 | `devops_watch_stack` | Check the health of a named vendor stack. Where the server identifies the caller (stdio, or HTTP with `jwt`/`oauth` auth), pass `vendors` once to save the list and later calls reuse it; on HTTP with `MCP_AUTH_MODE=none` nothing is saved and `vendors` is required on every call. Returns an aggregate health rollup plus per-vendor detail. |
 | `devops_check_certs` | Inspect SSL/TLS certificate health for one or more domains via a real TLS handshake. Reports expiry, chain depth, protocol version, cipher suite, and HSTS presence on HTTP ports. Pure TypeScript — no external API. |
 | `devops_check_dns` | Resolve DNS records and verify propagation for one or more domains across Google (8.8.8.8), Cloudflare (1.1.1.1), and Quad9 (9.9.9.9). Reports per-resolver latency and resolver discrepancies. Pure TypeScript — no external API. |
@@ -90,10 +90,11 @@ Built-in vendor registry:
 
 ### `devops_get_incidents` <sub>tool</sub>
 
-- `filter`: `all` (default), `active`, `resolved`, or `scheduled` (maintenance windows only). `limit` (default 20, max 50) with `offset` for paging
-- Returns per-update bodies as plain text in chronological order, affected component names, duration in minutes for resolved incidents, and a shortlink. Google Cloud and AWS incidents also carry `affected_locations` (region ID, name, and whether it is still affected; on AWS, the one region the event names, or `global`). Each incident carries `source`: `api`, or `history` for an archive record (title, impact, times, and final message only)
+- `filter`: `all` (default), `active`, `resolved`, or `scheduled` (maintenance windows only). `limit` (default 10, max 50) with `offset` for paging
+- Returns each incident's newest update as plain text by default (`updates: "latest"`), or its whole timeline oldest first with `updates: "all"`; `update_count` gives how many updates it has either way. Also affected component names, duration in minutes for resolved incidents, and a shortlink. Google Cloud and AWS incidents also carry `affected_locations` (region ID, name, and whether it is still affected; on AWS, the one region the event names, or `global`). Each incident carries `source`: `api`, or `history` for an archive record (title, impact, times, and final message only)
 - `since` and `until` (`YYYY-MM-DD`, UTC) bound the start date and work with `filter: "all"` or `"resolved"`; `since` also reads the Statuspage history archive back up to 24 months, past the API's newest-50 limit; a call that hits that limit without `since` is told to set it. On incident.io vendors the feed lists the last 90 days, a `notice` says when the page publishes older incidents, and `since` reads them back up to 24 months as full records. `match` keeps incidents whose title, component names, or (on Google Cloud and AWS) location names and IDs contain every space-separated term given (up to 200 characters); a term joined by punctuation, such as `eu-central-1`, must find its words together and in order within one of them
-- Responses are capped at 64,000 bytes per surface; a cut page sets `truncated: true` and `nextOffset`. `full_updates: true` keeps every update on a single oversized incident
+- On Statuspage vendors the maintenance list holds the 50 most recent windows by start and has no pagination. A call whose list is that full sets `maintenanceCeiling: 50` (beside `upstreamCeiling`, which counts incidents) and a `notice` naming the earliest window's start date: `filter: "all"` with `since` reads older completed windows from the history archive, and upcoming windows before it are on the status page only
+- `limit` is the only page boundary: a page holds `limit` whole incidents, and when more matched it sets `truncated: true` and `nextOffset`. `updates: "all"` is heavier, so pair it with a smaller `limit` on a long history
 - Errors: `invalid_since` and `invalid_until` (`filter: "active"` or `"scheduled"`, or `until` before `since`); `statuspage_not_found` (a raw URL that serves no Atlassian Statuspage API, naming the registry slug where one exists; not retryable, unlike `statuspage_unavailable`)
 - Feeds with no data for a filter return empty: `resolved` for Azure, `scheduled` for AWS, Azure, Azure DevOps, Google Cloud, and Slack, and for a Statuspage page that publishes no maintenance feed (a `notice` says so). An empty `active` or `resolved` that read no incident suggests `scheduled` only where the vendor publishes maintenance windows. History is short where a vendor reads no archive: AWS keeps resolved events for a few hours, and Status.io (`gitlab`, `neon`) lists current incidents only. On those feeds a `since` earlier than the oldest record returned, or an `until` without `since`, gets a `notice` naming the date the feed starts
 
@@ -129,7 +130,7 @@ Built-in vendor registry:
 
 - Takes a vendor slug or display name and returns a category-tailored markdown playbook, with generic guidance for unrecognized vendors
 - Optional `incident_summary`, `affected_components`, and `vendor_indicator` add a subsystem section and severity-based urgency
-- `nextToolSuggestions` pre-fills follow-up calls, including cert and DNS checks when `your_domain` is given. With `DEVOPS_STATUS_DISABLE_ACTIVE_PROBES=true`, guidance uses manual commands (`dig`, `openssl s_client`) instead
+- `nextToolSuggestions` pre-fills follow-up calls, including cert and DNS checks when `your_domain` reads as a host for that tool (an IP address gets the certificate check only; an entry with a user name before `@` gets neither). With `DEVOPS_STATUS_DISABLE_ACTIVE_PROBES=true`, guidance uses manual commands (`dig`, `openssl s_client`) instead
 
 ---
 
@@ -214,7 +215,7 @@ No API keys required. All environment variables are optional.
 | `MCP_SESSION_MODE` | HTTP session handling: `stateless`, `stateful`, or `auto`. | `stateless` |
 | `MCP_AUTH_MODE` | Auth mode: `none`, `jwt`, or `oauth`. | `none` |
 | `MCP_LOG_LEVEL` | Log level (RFC 5424). | `info` |
-| `LOGS_DIR` | Directory for log files (Node.js only). | `<project-root>/logs` |
+| `LOGS_DIR` | Directory for log files (Node.js only). A relative path resolves against the application root, which for an installed server is the server package's own directory. | `<app-root>/logs` |
 | `OTEL_ENABLED` | Enable [OpenTelemetry instrumentation](https://github.com/cyanheads/mcp-ts-core/tree/main/docs/telemetry). | `false` |
 
 An invalid `DEVOPS_STATUS_*` value stops startup with an error naming the variable.

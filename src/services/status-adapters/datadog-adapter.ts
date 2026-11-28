@@ -387,38 +387,51 @@ export function mapDatadogScheduledMaintenances(
 
 // --- Fetchers ---
 
-function fetchRaw(target: DatadogTarget): Promise<{ data: DatadogConfig; cached: boolean }> {
+/** The page document; `signal` is the caller's cancellation. */
+function fetchRaw(
+  target: DatadogTarget,
+  options: { signal?: AbortSignal },
+): Promise<{ data: DatadogConfig; cached: boolean }> {
   const { cacheTtlMs, fetchTimeoutMs } = getServerConfig();
   const url = `${target.url}${DATADOG_CONFIG_PATH}`;
-  return fetchCached<DatadogConfig>(url, cacheTtlMs, fetchTimeoutMs, async (res) => {
-    const body: unknown = await res.json();
-    if (!ConfigEnvelopeSchema.safeParse(body).success) {
-      throw serviceUnavailable(
-        `${url} returned a body without the components and incidents arrays and the maintenances list a Datadog status page document carries.`,
-        { reason: 'statuspage_unavailable', url },
-      );
-    }
-    return body as DatadogConfig;
-  });
+  return fetchCached<DatadogConfig>(
+    url,
+    cacheTtlMs,
+    fetchTimeoutMs,
+    async (res) => {
+      const body: unknown = await res.json();
+      if (!ConfigEnvelopeSchema.safeParse(body).success) {
+        throw serviceUnavailable(
+          `${url} returned a body without the components and incidents arrays and the maintenances list a Datadog status page document carries.`,
+          { reason: 'statuspage_unavailable', url },
+        );
+      }
+      return body as DatadogConfig;
+    },
+    options,
+  );
 }
 
 export async function fetchDatadogSummary(
   target: DatadogTarget,
+  options: { signal?: AbortSignal } = {},
 ): Promise<{ data: StatuspageSummaryResponse; cached: boolean }> {
-  const { data, cached } = await fetchRaw(target);
+  const { data, cached } = await fetchRaw(target, options);
   return { data: mapDatadogSummary(data, target), cached };
 }
 
 export async function fetchDatadogIncidents(
   target: DatadogTarget,
+  options: { signal?: AbortSignal } = {},
 ): Promise<{ data: StatuspageIncidentsResponse; cached: boolean }> {
-  const { data, cached } = await fetchRaw(target);
+  const { data, cached } = await fetchRaw(target, options);
   return { data: mapDatadogIncidents(data, target), cached };
 }
 
 export async function fetchDatadogScheduledMaintenances(
   target: DatadogTarget,
+  options: { signal?: AbortSignal } = {},
 ): Promise<{ data: StatuspageScheduledMaintenancesResponse; cached: boolean }> {
-  const { data, cached } = await fetchRaw(target);
+  const { data, cached } = await fetchRaw(target, options);
   return { data: mapDatadogScheduledMaintenances(data, target), cached };
 }

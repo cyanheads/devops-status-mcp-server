@@ -6,7 +6,8 @@
  * archive, a transport or shape failure, a timestamp outside the known grammar, a
  * page that does not step back one quarter, the walk's time limit passing — comes
  * back as a value naming the gap rather than a throw. It supplements the documented
- * v2 feed and must never degrade it.
+ * v2 feed and must never degrade it. The caller's cancellation is no gap: it rejects
+ * the read with the caller's abort.
  * @module services/statuspage/incident-history
  */
 
@@ -205,12 +206,14 @@ function describeFetchFailure(err: unknown, page: number): string {
  *
  * Every page shares one 30-second limit: each is requested under what is left of it,
  * capped at the configured fetch timeout, and none is requested once it has passed. A
- * walk the limit stops keeps the pages read before it, like any other gap.
+ * walk the limit stops keeps the pages read before it, like any other gap. Once `signal`
+ * aborts, no later page is requested and the read rejects with the caller's abort.
  */
 export async function readIncidentHistory(
   baseUrl: string,
   timeZone: string | undefined,
   floorMs: number,
+  options: { signal?: AbortSignal } = {},
 ): Promise<HistoryWalk> {
   const records: HistoryRecord[] = [];
   let readBackTo: string | null = null;
@@ -238,12 +241,12 @@ export async function readIncidentHistory(
     if (timeLeftMs <= 0) return stop(limitPassed(page));
     let data: StatuspageHistoryResponse;
     try {
-      ({ data } = await getStatuspageService().fetchHistory(
-        baseUrl,
-        page,
-        Math.min(fetchTimeoutMs, timeLeftMs),
-      ));
+      ({ data } = await getStatuspageService().fetchHistory(baseUrl, page, {
+        ...options,
+        timeoutMs: Math.min(fetchTimeoutMs, timeLeftMs),
+      }));
     } catch (err) {
+      options.signal?.throwIfAborted();
       return stop(Date.now() >= deadline ? limitPassed(page) : describeFetchFailure(err, page));
     }
 

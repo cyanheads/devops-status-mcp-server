@@ -1156,4 +1156,125 @@ describe('incident.io adapter', () => {
       });
     });
   });
+
+  /**
+   * The caller's cancellation (#105): a read sends nothing after the caller aborts, the
+   * request in flight is aborted with the caller's reason, and the read rejects with that
+   * reason — never a gap. Each step of a multi-request read keeps its own case.
+   */
+  describe("the caller's cancellation (#105)", () => {
+    const NOW = Date.parse('2026-11-16T08:00:00Z');
+    const reason = new Error('caller cancelled');
+    const day = (date: string) => Date.parse(`${date}T00:00:00Z`);
+    const windowRequests = () => requested().filter((url) => url.startsWith(`${CLERK_LIST}?`));
+    let caller: AbortController;
+    let abortedWith: unknown[];
+
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+      vi.setSystemTime(NOW);
+      caller = new AbortController();
+      abortedWith = [];
+    });
+
+    /**
+     * Serve Clerk's summary, default list, and every quarter window. The request `abortAt`
+     * picks aborts the caller from inside the fake and is then held: it rejects on its own
+     * abort, recording that abort's reason, or answers after 1 s, so a read that never sees
+     * the caller's abort still finishes.
+     */
+    function serveClerk(abortAt: (url: string) => boolean, abortReason: unknown = reason) {
+      http.route({
+        match: (request) => request.url.startsWith(CLERK_SUMMARY),
+        respond: (request) => {
+          const body = request.url === CLERK_SUMMARY ? fixture('clerk-summary') : { incidents: [] };
+          if (!abortAt(request.url)) return Response.json(body);
+          caller.abort(abortReason);
+          return new Promise<Response>((resolve, reject) => {
+            const timer = setTimeout(() => resolve(Response.json(body)), 1000);
+            request.signal.addEventListener(
+              'abort',
+              () => {
+                clearTimeout(timer);
+                abortedWith.push(request.signal.reason);
+                reject(request.signal.reason);
+              },
+              { once: true },
+            );
+          });
+        },
+      });
+    }
+
+    /** `read`'s value or rejection, once any held request has had time to answer. */
+    async function settle(read: Promise<unknown>): Promise<unknown> {
+      const settled = read.then(
+        (value) => value,
+        (err: unknown) => err,
+      );
+      await vi.advanceTimersByTimeAsync(1000);
+      return settled;
+    }
+
+    function expectCancelled(outcome: unknown, expected: unknown = reason) {
+      expect(outcome).toBe(expected);
+      expect(abortedWith).toHaveLength(1);
+      expect(abortedWith[0]).toBe(expected);
+    }
+
+    it('requests no incident list after an abort while the summary is in flight', async () => {
+      serveClerk((url) => url === CLERK_SUMMARY);
+      expectCancelled(await settle(fetchIncidentioIncidents(CLERK, { signal: caller.signal })));
+      expect(requested()).toEqual([CLERK_SUMMARY]);
+    });
+
+    it('aborts the incident list in flight once the summary has answered', async () => {
+      serveClerk((url) => url === CLERK_LIST);
+      expectCancelled(await settle(fetchIncidentioIncidents(CLERK, { signal: caller.signal })));
+      expect(requested()).toEqual([CLERK_SUMMARY, CLERK_LIST]);
+    });
+
+    it('reads no data_available_since on an already-aborted signal', async () => {
+      serveClerk(() => false);
+      caller.abort(reason);
+      await expect(
+        fetchIncidentioDataAvailableSince(CLERK, { signal: caller.signal }),
+      ).rejects.toBe(reason);
+      expect(requested()).toEqual([]);
+    });
+
+    it('reads history no further after an abort while the summary is in flight', async () => {
+      serveClerk((url) => url === CLERK_SUMMARY);
+      expectCancelled(
+        await settle(readIncidentioHistory(CLERK, day('2024-11-16'), { signal: caller.signal })),
+      );
+      expect(requested()).toEqual([CLERK_SUMMARY]);
+    });
+
+    it.each([
+      ['the first window', 1],
+      ['a later window', 2],
+    ])('requests no window after an abort while %s is in flight', async (_label, abortAt) => {
+      let windows = 0;
+      serveClerk((url) => url.startsWith(`${CLERK_LIST}?`) && ++windows === abortAt);
+      expectCancelled(
+        await settle(readIncidentioHistory(CLERK, day('2024-11-16'), { signal: caller.signal })),
+      );
+      expect(requested()[0]).toBe(CLERK_SUMMARY);
+      expect(windowRequests()).toHaveLength(abortAt);
+    });
+
+    /** A caller's reason that is itself an McpError still rejects, never reads as a gap. */
+    it.each([
+      ['the summary', (url: string) => url === CLERK_SUMMARY],
+      ['a window', (url: string) => url.startsWith(`${CLERK_LIST}?`)],
+    ])('rejects on an McpError reason while %s is in flight', async (_label, abortAt) => {
+      const mcpReason = new McpError(JsonRpcErrorCode.Timeout, 'request deadline passed');
+      serveClerk(abortAt, mcpReason);
+      expectCancelled(
+        await settle(readIncidentioHistory(CLERK, day('2024-11-16'), { signal: caller.signal })),
+        mcpReason,
+      );
+    });
+  });
 });

@@ -374,40 +374,51 @@ export function mapFirehydrantScheduledMaintenances(
 
 // --- Fetchers ---
 
+/** The status payload; `signal` is the caller's cancellation. */
 function fetchRaw(
   target: FirehydrantTarget,
+  options: { signal?: AbortSignal },
 ): Promise<{ data: FirehydrantPayload; cached: boolean }> {
   const { cacheTtlMs, fetchTimeoutMs } = getServerConfig();
   const url = `${target.url}${FIREHYDRANT_DATA_PATH}`;
-  return fetchCached<FirehydrantPayload>(url, cacheTtlMs, fetchTimeoutMs, async (res) => {
-    const body: unknown = await res.json();
-    if (!PayloadEnvelopeSchema.safeParse(body).success) {
-      throw serviceUnavailable(
-        `${url} returned a body without the incidents and components arrays a Firehydrant status payload carries.`,
-        { reason: 'statuspage_unavailable', url },
-      );
-    }
-    return body as FirehydrantPayload;
-  });
+  return fetchCached<FirehydrantPayload>(
+    url,
+    cacheTtlMs,
+    fetchTimeoutMs,
+    async (res) => {
+      const body: unknown = await res.json();
+      if (!PayloadEnvelopeSchema.safeParse(body).success) {
+        throw serviceUnavailable(
+          `${url} returned a body without the incidents and components arrays a Firehydrant status payload carries.`,
+          { reason: 'statuspage_unavailable', url },
+        );
+      }
+      return body as FirehydrantPayload;
+    },
+    options,
+  );
 }
 
 export async function fetchFirehydrantSummary(
   target: FirehydrantTarget,
+  options: { signal?: AbortSignal } = {},
 ): Promise<{ data: StatuspageSummaryResponse; cached: boolean }> {
-  const { data, cached } = await fetchRaw(target);
+  const { data, cached } = await fetchRaw(target, options);
   return { data: mapFirehydrantSummary(data, target), cached };
 }
 
 export async function fetchFirehydrantIncidents(
   target: FirehydrantTarget,
+  options: { signal?: AbortSignal } = {},
 ): Promise<{ data: StatuspageIncidentsResponse; cached: boolean }> {
-  const { data, cached } = await fetchRaw(target);
+  const { data, cached } = await fetchRaw(target, options);
   return { data: mapFirehydrantIncidents(data, target), cached };
 }
 
 export async function fetchFirehydrantScheduledMaintenances(
   target: FirehydrantTarget,
+  options: { signal?: AbortSignal } = {},
 ): Promise<{ data: StatuspageScheduledMaintenancesResponse; cached: boolean }> {
-  const { data, cached } = await fetchRaw(target);
+  const { data, cached } = await fetchRaw(target, options);
   return { data: mapFirehydrantScheduledMaintenances(data, target), cached };
 }

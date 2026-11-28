@@ -177,24 +177,33 @@ export function mapAzureIncidents(
 
 // --- Fetchers ---
 
-function fetchRaw(): Promise<{ data: AzureFeedItem[]; cached: boolean }> {
+/** The RSS feed; `signal` is the caller's cancellation. */
+function fetchRaw(options: {
+  signal?: AbortSignal;
+}): Promise<{ data: AzureFeedItem[]; cached: boolean }> {
   const { cacheTtlMs, fetchTimeoutMs } = getServerConfig();
-  return fetchCached(AZURE_FEED_URL, cacheTtlMs, fetchTimeoutMs, async (res) =>
-    parseAzureFeed(await res.text()),
+  return fetchCached(
+    AZURE_FEED_URL,
+    cacheTtlMs,
+    fetchTimeoutMs,
+    async (res) => parseAzureFeed(await res.text()),
+    options,
   );
 }
 
 export async function fetchAzureSummary(
   target: AzureTarget,
+  options: { signal?: AbortSignal } = {},
 ): Promise<{ data: StatuspageSummaryResponse; cached: boolean }> {
-  const { data, cached } = await fetchRaw();
+  const { data, cached } = await fetchRaw(options);
   return { data: mapAzureSummary(data, target), cached };
 }
 
 export async function fetchAzureIncidents(
   target: AzureTarget,
+  options: { signal?: AbortSignal } = {},
 ): Promise<{ data: StatuspageIncidentsResponse; cached: boolean }> {
-  const { data, cached } = await fetchRaw();
+  const { data, cached } = await fetchRaw(options);
   return { data: mapAzureIncidents(data, target), cached };
 }
 

@@ -336,33 +336,44 @@ export function mapGcpIncidents(
 
 // --- Fetchers ---
 
-function fetchRaw(): Promise<{ data: GcpIncident[]; cached: boolean }> {
+/** The incident feed; `signal` is the caller's cancellation. */
+function fetchRaw(options: {
+  signal?: AbortSignal;
+}): Promise<{ data: GcpIncident[]; cached: boolean }> {
   const { cacheTtlMs, fetchTimeoutMs } = getServerConfig();
-  return fetchCached<GcpIncident[]>(GCP_INCIDENTS_URL, cacheTtlMs, fetchTimeoutMs, async (res) => {
-    const body: unknown = await res.json();
-    if (!Array.isArray(body)) {
-      const kind =
-        body === null ? 'null' : typeof body === 'object' ? 'an object' : `a ${typeof body}`;
-      throw serviceUnavailable(
-        `${GCP_INCIDENTS_URL} returned ${kind} rather than the incident array the feed publishes.`,
-        { reason: 'statuspage_unavailable', url: GCP_INCIDENTS_URL },
-      );
-    }
-    return body as GcpIncident[];
-  });
+  return fetchCached<GcpIncident[]>(
+    GCP_INCIDENTS_URL,
+    cacheTtlMs,
+    fetchTimeoutMs,
+    async (res) => {
+      const body: unknown = await res.json();
+      if (!Array.isArray(body)) {
+        const kind =
+          body === null ? 'null' : typeof body === 'object' ? 'an object' : `a ${typeof body}`;
+        throw serviceUnavailable(
+          `${GCP_INCIDENTS_URL} returned ${kind} rather than the incident array the feed publishes.`,
+          { reason: 'statuspage_unavailable', url: GCP_INCIDENTS_URL },
+        );
+      }
+      return body as GcpIncident[];
+    },
+    options,
+  );
 }
 
 export async function fetchGcpSummary(
   target: GcpTarget,
+  options: { signal?: AbortSignal } = {},
 ): Promise<{ data: StatuspageSummaryResponse; cached: boolean }> {
-  const { data, cached } = await fetchRaw();
+  const { data, cached } = await fetchRaw(options);
   return { data: mapGcpSummary(data, target), cached };
 }
 
 export async function fetchGcpIncidents(
   target: GcpTarget,
+  options: { signal?: AbortSignal } = {},
 ): Promise<{ data: StatuspageIncidentsResponse; cached: boolean }> {
-  const { data, cached } = await fetchRaw();
+  const { data, cached } = await fetchRaw(options);
   return { data: mapGcpIncidents(data, target), cached };
 }
 

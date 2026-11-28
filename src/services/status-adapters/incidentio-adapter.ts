@@ -523,6 +523,7 @@ function summaryUrl(target: IncidentioTarget): string {
 function fetchSummaryDocument(
   target: IncidentioTarget,
   timeoutMs: number,
+  { signal }: { signal?: AbortSignal },
 ): Promise<{ data: IncidentioSummaryDocument; cached: boolean }> {
   const url = summaryUrl(target);
   return fetchCached<IncidentioSummaryDocument>(
@@ -539,6 +540,7 @@ function fetchSummaryDocument(
       }
       return body as IncidentioSummaryDocument;
     },
+    { signal },
   );
 }
 
@@ -546,7 +548,7 @@ function fetchSummaryDocument(
 function fetchIncidentList(
   target: IncidentioTarget,
   timeoutMs: number,
-  window?: { start: number; end: number },
+  { signal, window }: { signal?: AbortSignal; window?: { start: number; end: number } },
 ): Promise<{ data: IncidentioIncidentList; cached: boolean }> {
   const query = window
     ? `?start_at=${new Date(window.start).toISOString()}&end_at=${new Date(window.end).toISOString()}`
@@ -566,34 +568,47 @@ function fetchIncidentList(
       }
       return body as IncidentioIncidentList;
     },
+    { signal },
   );
 }
 
-/** The summary, then the default incident list — only once the summary vouches for the host. */
-async function fetchPage(target: IncidentioTarget): Promise<{
+/**
+ * The summary, then the default incident list — only once the summary vouches for the host.
+ * Every fetcher below takes the caller's cancellation as `signal`.
+ */
+async function fetchPage(
+  target: IncidentioTarget,
+  options: { signal?: AbortSignal },
+): Promise<{
   doc: IncidentioSummaryDocument;
   list: IncidentioIncidentList;
   cached: boolean;
 }> {
   const { fetchTimeoutMs } = getServerConfig();
-  const summary = await fetchSummaryDocument(target, fetchTimeoutMs);
-  const list = await fetchIncidentList(target, fetchTimeoutMs);
+  const summary = await fetchSummaryDocument(target, fetchTimeoutMs, options);
+  const list = await fetchIncidentList(target, fetchTimeoutMs, options);
   return { doc: summary.data, list: list.data, cached: summary.cached && list.cached };
 }
 
 /** Current health: components, open incidents, and the maintenance windows not completed. */
 export async function fetchIncidentioSummary(
   target: IncidentioTarget,
+  options: { signal?: AbortSignal } = {},
 ): Promise<{ data: StatuspageSummaryResponse; cached: boolean }> {
-  const { data, cached } = await fetchSummaryDocument(target, getServerConfig().fetchTimeoutMs);
+  const { data, cached } = await fetchSummaryDocument(
+    target,
+    getServerConfig().fetchTimeoutMs,
+    options,
+  );
   return { data: mapSummary(data, target), cached };
 }
 
 /** The incidents of the default 90-day window, newest first; maintenance records are left out. */
 export async function fetchIncidentioIncidents(
   target: IncidentioTarget,
+  options: { signal?: AbortSignal } = {},
 ): Promise<{ data: StatuspageIncidentsResponse; cached: boolean }> {
-  const { doc, list, cached } = await fetchPage(target);
+  const { doc, list, cached } = await fetchPage(target, options);
   const page = readPage(doc, target);
   const incidents = list.incidents
     .filter((r) => !isMaintenance(r))
@@ -608,8 +623,9 @@ export async function fetchIncidentioIncidents(
  */
 export async function fetchIncidentioScheduledMaintenances(
   target: IncidentioTarget,
+  options: { signal?: AbortSignal } = {},
 ): Promise<{ data: StatuspageScheduledMaintenancesResponse; cached: boolean }> {
-  const { doc, list, cached } = await fetchPage(target);
+  const { doc, list, cached } = await fetchPage(target, options);
   const page = readPage(doc, target);
   const windows = uniqueById([
     ...doc.summary.scheduled_maintenances,
@@ -625,8 +641,9 @@ export async function fetchIncidentioScheduledMaintenances(
 /** The page's `data_available_since` — how far back it publishes records — or null when absent. */
 export async function fetchIncidentioDataAvailableSince(
   target: IncidentioTarget,
+  options: { signal?: AbortSignal } = {},
 ): Promise<string | null> {
-  const { data } = await fetchSummaryDocument(target, getServerConfig().fetchTimeoutMs);
+  const { data } = await fetchSummaryDocument(target, getServerConfig().fetchTimeoutMs, options);
   return data.summary.data_available_since ?? null;
 }
 
@@ -644,12 +661,15 @@ function quarterStart(quarter: number): number {
  * Every way the read can stop short — the summary or a window failing, or the limit
  * passing — comes back as a `gap` naming it, with the records of the quarters read so far
  * and `readBackTo` the start of the oldest of them. The read supplements the default
- * window and never fails the call. Records are full records, maintenance included; a
- * record listed in two windows is returned once.
+ * window and never fails the call, except on the caller's cancellation: once `signal`
+ * aborts, no later window is requested and the read rejects with the caller's abort.
+ * Records are full records, maintenance included; a record listed in two windows is
+ * returned once.
  */
 export async function readIncidentioHistory(
   target: IncidentioTarget,
   floorMs: number,
+  options: { signal?: AbortSignal } = {},
 ): Promise<IncidentioHistoryWalk> {
   const { fetchTimeoutMs } = getServerConfig();
   const deadline = Date.now() + HISTORY_DEADLINE_MS;
@@ -657,8 +677,9 @@ export async function readIncidentioHistory(
 
   let page: PageContext;
   try {
-    page = readPage((await fetchSummaryDocument(target, timeLeft())).data, target);
+    page = readPage((await fetchSummaryDocument(target, timeLeft(), options)).data, target);
   } catch (err) {
+    options.signal?.throwIfAborted();
     if (!(err instanceof McpError)) throw err;
     return {
       records: [],
@@ -689,8 +710,10 @@ export async function readIncidentioHistory(
     if (deadline - Date.now() <= 0) return walk(limitPassed(from));
     try {
       const window = { start, end: quarterStart(quarter + 1) };
-      read.push(...(await fetchIncidentList(target, timeLeft(), window)).data.incidents);
+      const list = await fetchIncidentList(target, timeLeft(), { ...options, window });
+      read.push(...list.data.incidents);
     } catch (err) {
+      options.signal?.throwIfAborted();
       if (!(err instanceof McpError)) throw err;
       return walk(
         Date.now() >= deadline

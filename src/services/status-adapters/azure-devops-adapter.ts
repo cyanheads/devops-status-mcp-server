@@ -330,25 +330,40 @@ export function mapAzureDevOpsSummary(
 
 // --- Fetchers ---
 
-function fetchHealth(): Promise<{ data: AzureDevOpsHealth; cached: boolean }> {
+/** The health endpoint; `signal` is the caller's cancellation. */
+function fetchHealth(options: {
+  signal?: AbortSignal;
+}): Promise<{ data: AzureDevOpsHealth; cached: boolean }> {
   const { cacheTtlMs, fetchTimeoutMs } = getServerConfig();
-  return fetchCached(HEALTH_URL, cacheTtlMs, fetchTimeoutMs, async (res) =>
-    parseAzureDevOpsHealth(await res.json()),
+  return fetchCached(
+    HEALTH_URL,
+    cacheTtlMs,
+    fetchTimeoutMs,
+    async (res) => parseAzureDevOpsHealth(await res.json()),
+    options,
   );
 }
 
-function fetchFeed(): Promise<{ data: AzureDevOpsFeedItem[]; cached: boolean }> {
+/** The RSS feed; `signal` is the caller's cancellation. */
+function fetchFeed(options: {
+  signal?: AbortSignal;
+}): Promise<{ data: AzureDevOpsFeedItem[]; cached: boolean }> {
   const { cacheTtlMs, fetchTimeoutMs } = getServerConfig();
-  return fetchCached(FEED_URL, cacheTtlMs, fetchTimeoutMs, async (res) =>
-    parseAzureDevOpsFeed(await res.text()),
+  return fetchCached(
+    FEED_URL,
+    cacheTtlMs,
+    fetchTimeoutMs,
+    async (res) => parseAzureDevOpsFeed(await res.text()),
+    options,
   );
 }
 
 /** Health and feed are fetched together; the summary needs both. */
 export async function fetchAzureDevOpsSummary(
   target: AzureDevOpsTarget,
+  options: { signal?: AbortSignal } = {},
 ): Promise<{ data: StatuspageSummaryResponse; cached: boolean }> {
-  const [health, feed] = await Promise.all([fetchHealth(), fetchFeed()]);
+  const [health, feed] = await Promise.all([fetchHealth(options), fetchFeed(options)]);
   return {
     data: mapAzureDevOpsSummary(health.data, feed.data, target),
     cached: health.cached && feed.cached,
@@ -357,8 +372,9 @@ export async function fetchAzureDevOpsSummary(
 
 export async function fetchAzureDevOpsIncidents(
   target: AzureDevOpsTarget,
+  options: { signal?: AbortSignal } = {},
 ): Promise<{ data: StatuspageIncidentsResponse; cached: boolean }> {
-  const { data, cached } = await fetchFeed();
+  const { data, cached } = await fetchFeed(options);
   return { data: mapAzureDevOpsIncidents(data, target), cached };
 }
 

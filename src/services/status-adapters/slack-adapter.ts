@@ -179,8 +179,10 @@ export function mapSlackIncidents(
 
 // --- Fetchers ---
 
+/** Current health; `signal` is the caller's cancellation. */
 export async function fetchSlackSummary(
   target: SlackTarget,
+  options: { signal?: AbortSignal } = {},
 ): Promise<{ data: StatuspageSummaryResponse; cached: boolean }> {
   const { cacheTtlMs, fetchTimeoutMs } = getServerConfig();
   const url = `${target.url}/api/v2.0.0/current`;
@@ -198,12 +200,15 @@ export async function fetchSlackSummary(
       }
       return body as SlackCurrent;
     },
+    options,
   );
   return { data: mapSlackSummary(data, target), cached };
 }
 
+/** The incident history; `signal` is the caller's cancellation. */
 export async function fetchSlackIncidents(
   target: SlackTarget,
+  options: { signal?: AbortSignal } = {},
 ): Promise<{ data: StatuspageIncidentsResponse; cached: boolean }> {
   const { cacheTtlMs, fetchTimeoutMs } = getServerConfig();
   const url = `${target.url}/api/v2.0.0/history`;
@@ -221,6 +226,7 @@ export async function fetchSlackIncidents(
       }
       return body as SlackIncident[];
     },
+    options,
   );
   return { data: mapSlackIncidents(data, target), cached };
 }

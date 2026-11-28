@@ -2,11 +2,13 @@
  * @fileoverview Tests for the shared cached fetch helper — per-hop redirect
  * re-validation against the SSRF guard, transport failures mapped onto the
  * statuspage_unavailable contract, the cache's key normalization and byte bounds,
- * the upstream body read limit, and concurrent reads of one URL sharing one request.
+ * the upstream body read limit, concurrent reads of one URL sharing one request, and
+ * each caller's cancellation signal against that shared request.
  * @module tests/utils/cached-fetch.test
  */
 
 import { lookup } from 'node:dns/promises';
+import { getEventListeners } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { JsonRpcErrorCode, McpError, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -26,8 +28,12 @@ import {
 import { assertSafeUrl } from '@/utils/ssrf-guard.js';
 
 /** A JSON read through the cache, the way the status adapters perform one. */
-const fetchJsonCached = <T>(url: string, ttlMs: number, timeoutMs: number) =>
-  fetchCached<T>(url, ttlMs, timeoutMs, (res) => res.json() as Promise<T>);
+const fetchJsonCached = <T>(
+  url: string,
+  ttlMs: number,
+  timeoutMs: number,
+  options?: { signal?: AbortSignal | undefined },
+) => fetchCached<T>(url, ttlMs, timeoutMs, (res) => res.json() as Promise<T>, options);
 
 /**
  * The guard itself is covered in ssrf-guard.test.ts. Mocking it here keeps these
@@ -836,5 +842,406 @@ describe('fetchCached concurrent reads of one URL', () => {
     expect(summary.data.components).toHaveLength(40);
     expect(incidents.data.incidents).toHaveLength(7);
     expect([summary.cached, incidents.cached]).toEqual([false, false]);
+  });
+});
+
+/** One request the abortable fetch fake received. */
+interface FetchCall {
+  respond: (res: Response) => void;
+  /** The signal the request itself was given — held here so it is never collected mid-test. */
+  signal: AbortSignal;
+  url: string;
+}
+
+/** A distinct abort reason per call, so a rejection can be matched to its caller by identity. */
+const cancellation = () => new DOMException('The caller cancelled the request.', 'AbortError');
+
+/** Runs every pending promise reaction, so a request released mid-step has settled unobserved. */
+const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+describe('fetchCached caller cancellation', () => {
+  /** Throws raised inside a fake, which the code under test would otherwise read as upstream failures. */
+  const faults: unknown[] = [];
+
+  beforeEach(() => {
+    clearFetchCache();
+    faults.length = 0;
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    expect(faults).toEqual([]);
+  });
+
+  function guarded<A extends unknown[]>(step: (...args: A) => void) {
+    return (...args: A): void => {
+      try {
+        step(...args);
+      } catch (err) {
+        faults.push(err);
+      }
+    };
+  }
+
+  /**
+   * A fetch that answers only when told to and, like the platform's, rejects with its
+   * signal's reason when that signal aborts. `onCall` runs inside the fetch once the
+   * request is in flight.
+   */
+  function abortableFetch(onCall?: (call: FetchCall) => void) {
+    const calls: FetchCall[] = [];
+    const fetchMock = vi.fn((url: string, init: RequestInit) => {
+      const signal = init.signal as AbortSignal;
+      const { promise, resolve, reject } = Promise.withResolvers<Response>();
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      const call = { url, signal, respond: resolve };
+      calls.push(call);
+      if (onCall) guarded(onCall)(call);
+      return promise;
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    return { fetchMock, calls };
+  }
+
+  it('rejects a caller whose signal is already aborted with its reason, sends nothing, and leaves other callers alone', async () => {
+    const url = freshUrl();
+    const { fetchMock, calls } = abortableFetch();
+    const reason = cancellation();
+    const aborted = AbortSignal.abort(reason);
+
+    // Cold cache: nothing is sent, and no in-flight record is left behind.
+    await expect(fetchJsonCached(url, 60_000, 5_000, { signal: aborted })).rejects.toBe(reason);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // A request in flight: the aborted caller never joins it, and it goes on for its own caller.
+    const live = fetchJsonCached(url, 60_000, 5_000);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await expect(fetchJsonCached(url, 60_000, 5_000, { signal: aborted })).rejects.toBe(reason);
+    expect(calls[0]?.signal.aborted).toBe(false);
+    calls[0]?.respond(Response.json({ page: 'ok' }));
+    expect(await live).toEqual({ data: { page: 'ok' }, cached: false });
+
+    // A cached value: an aborted caller still gets its abort, never the value.
+    await expect(fetchJsonCached(url, 60_000, 5_000, { signal: aborted })).rejects.toBe(reason);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects a caller aborted while its request waits for headers with its own reason, and aborts that request at once', async () => {
+    const url = freshUrl();
+    const caller = new AbortController();
+    const reason = cancellation();
+    let atAbort: { aborted: boolean; reason: unknown } | undefined;
+    const { fetchMock, calls } = abortableFetch((call) => {
+      // The abort lands once the call has returned and is waiting on this request.
+      if (call === calls[0]) {
+        queueMicrotask(
+          guarded(() => {
+            caller.abort(reason);
+            atAbort = { aborted: call.signal.aborted, reason: call.signal.reason };
+          }),
+        );
+      }
+    });
+
+    const err = await fetchJsonCached(url, 60_000, 5_000, { signal: caller.signal }).catch(
+      (e: unknown) => e,
+    );
+
+    expect(err).toBe(reason);
+    expect(atAbort?.aborted).toBe(true);
+    expect(atAbort?.reason).toBe(reason);
+    await settle();
+    expect(fetchCacheStats().entries).toBe(0);
+
+    // The in-flight record went with the abort, so the next read sends a new request.
+    const next = fetchJsonCached(url, 60_000, 5_000);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    calls[1]?.respond(Response.json({ page: 'ok' }));
+    expect(await next).toEqual({ data: { page: 'ok' }, cached: false });
+  });
+
+  it('releases the request before the call returns when the caller aborts synchronously inside the fetch', async () => {
+    const url = freshUrl();
+    const caller = new AbortController();
+    const reason = cancellation();
+    const { calls } = abortableFetch(() => caller.abort(reason));
+
+    const read = fetchJsonCached(url, 60_000, 5_000, { signal: caller.signal }).catch(
+      (e: unknown) => e,
+    );
+
+    expect(calls[0]?.signal.aborted).toBe(true);
+    expect(calls[0]?.signal.reason).toBe(reason);
+    expect(await read).toBe(reason);
+    await settle();
+    expect(fetchCacheStats().entries).toBe(0);
+  });
+
+  it('rejects a caller aborted during the bounded body read with its own reason, and stores nothing', async () => {
+    const url = freshUrl();
+    const caller = new AbortController();
+    const reason = cancellation();
+    let pulls = 0;
+    let atAbort: { aborted: boolean; reason: unknown } | undefined;
+    abortableFetch((call) => {
+      const body = new ReadableStream<Uint8Array>(
+        {
+          start(controller) {
+            // A fetch body fails with the abort reason once its request's signal aborts.
+            call.signal.addEventListener('abort', () => controller.error(call.signal.reason), {
+              once: true,
+            });
+          },
+          pull: guarded((controller: ReadableStreamDefaultController<Uint8Array>) => {
+            if (++pulls === 1) {
+              controller.enqueue(new TextEncoder().encode('{"page":'));
+              return;
+            }
+            caller.abort(reason);
+            atAbort = { aborted: call.signal.aborted, reason: call.signal.reason };
+          }),
+        },
+        { highWaterMark: 0 },
+      );
+      call.respond(new Response(body));
+    });
+
+    const err = await fetchJsonCached(url, 60_000, 5_000, { signal: caller.signal }).catch(
+      (e: unknown) => e,
+    );
+
+    expect(err).toBe(reason);
+    // The abort came on the second read of the body, after its first chunk had arrived.
+    expect(pulls).toBe(2);
+    expect(atAbort?.aborted).toBe(true);
+    expect(atAbort?.reason).toBe(reason);
+    await settle();
+    expect(fetchCacheStats().entries).toBe(0);
+  });
+
+  it('stores nothing when its last waiter aborts while the read body is being parsed', async () => {
+    const url = freshUrl();
+    const caller = new AbortController();
+    const reason = cancellation();
+    const { fetchMock } = abortableFetch((call) => call.respond(Response.json({ page: 'late' })));
+
+    const err = await fetchCached(
+      url,
+      60_000,
+      5_000,
+      async (res) => {
+        guarded(() => caller.abort(reason))();
+        return res.json();
+      },
+      { signal: caller.signal },
+    ).catch((e: unknown) => e);
+
+    expect(err).toBe(reason);
+    await settle();
+    expect(fetchCacheStats().entries).toBe(0);
+    await fetchJsonCached(url, 60_000, 5_000).catch(() => undefined);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('sends no further hop once its caller aborts while a redirect target is being checked', async () => {
+    const url = freshUrl();
+    const target = 'https://cdn.example.net/summary.json';
+    const caller = new AbortController();
+    const reason = cancellation();
+    const { fetchMock, calls } = abortableFetch((call) =>
+      call.respond(new Response(null, { status: 302, headers: { location: target } })),
+    );
+    mockAssertSafeUrl.mockImplementationOnce(async () => guarded(() => caller.abort(reason))());
+
+    const err = await fetchJsonCached(url, 60_000, 5_000, { signal: caller.signal }).catch(
+      (e: unknown) => e,
+    );
+
+    expect(err).toBe(reason);
+    expect(mockAssertSafeUrl).toHaveBeenCalledWith(target);
+    expect(calls[0]?.signal.reason).toBe(reason);
+    await settle();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchCacheStats().entries).toBe(0);
+  });
+
+  it.each<[string, AbortSignal | undefined]>([
+    ['without a signal', undefined],
+    ['with a live signal of its own', new AbortController().signal],
+  ])(
+    'rejects only the waiter that aborts, while another waiting %s still receives the value',
+    async (_label, joinerSignal) => {
+      const url = freshUrl();
+      const leader = new AbortController();
+      const reason = cancellation();
+      const { fetchMock, calls } = abortableFetch();
+
+      const first = fetchJsonCached(url, 60_000, 5_000, { signal: leader.signal }).catch(
+        (e: unknown) => e,
+      );
+      const second = fetchJsonCached(url, 60_000, 5_000, { signal: joinerSignal });
+      const joiner = track(second);
+      leader.abort(reason);
+
+      expect(await first).toBe(reason);
+      expect(joiner.settled).toBe(false);
+      // The request follows no one caller's signal, so it is still live for the other waiter.
+      expect(calls[0]?.signal).not.toBe(leader.signal);
+      expect(calls[0]?.signal.aborted).toBe(false);
+
+      calls[0]?.respond(Response.json({ page: 'ok' }));
+      expect(await second).toEqual({ data: { page: 'ok' }, cached: false });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(await fetchJsonCached(url, 60_000, 5_000)).toEqual({
+        data: { page: 'ok' },
+        cached: true,
+      });
+    },
+  );
+
+  it('aborts the request when its last waiter aborts, drops its record at that moment, and keeps a newer request on the key', async () => {
+    const url = freshUrl();
+    const a = new AbortController();
+    const b = new AbortController();
+    const reasonA = cancellation();
+    const reasonB = cancellation();
+    const { fetchMock, calls } = abortableFetch();
+
+    const first = fetchJsonCached(url, 60_000, 5_000, { signal: a.signal }).catch(
+      (e: unknown) => e,
+    );
+    const second = fetchJsonCached(url, 60_000, 5_000, { signal: b.signal }).catch(
+      (e: unknown) => e,
+    );
+    a.abort(reasonA);
+    expect(calls[0]?.signal.aborted).toBe(false);
+
+    b.abort(reasonB);
+    // The last waiter's abort reaches the request at once, carrying that waiter's reason.
+    expect(calls[0]?.signal.aborted).toBe(true);
+    expect(calls[0]?.signal.reason).toBe(reasonB);
+    // Its in-flight record went at that moment, so a read now starts a new request.
+    const fresh = fetchJsonCached(url, 60_000, 5_000);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    expect(await first).toBe(reasonA);
+    expect(await second).toBe(reasonB);
+    // The released request has settled: it stored nothing and left the newer record in place.
+    await settle();
+    expect(fetchCacheStats().entries).toBe(0);
+    const joiner = fetchJsonCached(url, 60_000, 5_000);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    calls[1]?.respond(Response.json({ page: 'fresh' }));
+    const [x, y] = await Promise.all([fresh, joiner]);
+    expect(x).toEqual({ data: { page: 'fresh' }, cached: false });
+    expect(y.data).toBe(x.data);
+  });
+
+  it('keeps a newer request on the key when the last waiter of a request that just failed aborts before the failure reaches it', async () => {
+    const url = freshUrl();
+    const caller = new AbortController();
+    const reason = cancellation();
+    const { fetchMock, calls } = abortableFetch();
+
+    const first = fetchJsonCached(url, 60_000, 5_000, { signal: caller.signal }).catch(
+      (e: unknown) => e,
+    );
+    /**
+     * Once the request fails, a read arrives on every microtask. While the failed request
+     * still holds the key, the arrival joins it and leaves at once; the first to find the
+     * key free starts a newer request, and the first caller aborts in that same moment.
+     * Arriving every microtask finds the moment between the failed request dropping its
+     * record and its waiters hearing of the failure, without assuming how many it spans.
+     */
+    const newer = Promise.withResolvers<{ read: ReturnType<typeof fetchJsonCached> } | null>();
+    let arrivals = 0;
+    const arrive = guarded(() => {
+      if (++arrivals > 50) return newer.resolve(null);
+      const arrival = new AbortController();
+      const read = fetchJsonCached(url, 60_000, 5_000, { signal: arrival.signal });
+      if (fetchMock.mock.calls.length === 1) {
+        read.catch(() => undefined);
+        arrival.abort(cancellation());
+        queueMicrotask(arrive);
+        return;
+      }
+      caller.abort(reason);
+      newer.resolve({ read });
+    });
+    calls[0]?.respond(new Response('busy', { status: 503 }));
+    arrive();
+
+    const fresh = await newer.promise;
+    expect(fresh, 'an arrival that found the key free').not.toBeNull();
+    // The abort reached the first caller ahead of the failure, so it rejects with its own reason.
+    expect(await first).toBe(reason);
+    // The newer request keeps the key: a read now joins it instead of sending a third request.
+    const joiner = fetchJsonCached(url, 60_000, 5_000);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    calls[1]?.respond(Response.json({ page: 'fresh' }));
+    const [x, y] = await Promise.all([fresh!.read, joiner]);
+    expect(x).toEqual({ data: { page: 'fresh' }, cached: false });
+    expect(y.data).toBe(x.data);
+  });
+
+  it('still fails a timeout with its caller live as statuspage_unavailable, worded as a timeout', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const url = freshUrl();
+    const caller = new AbortController();
+    const { calls } = abortableFetch();
+
+    const read = fetchJsonCached(url, 60_000, 1_000, { signal: caller.signal }).catch(
+      (e: unknown) => e,
+    );
+    await vi.advanceTimersByTimeAsync(1_000);
+    const err = await read;
+
+    expect(err).toBeInstanceOf(McpError);
+    expect((err as McpError).code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect((err as McpError).message).toBe(`Timed out after 1000ms fetching ${url}`);
+    expect((err as McpError).data).toMatchObject({ reason: 'statuspage_unavailable', url });
+    expect(caller.signal.aborted).toBe(false);
+    expect(calls[0]?.signal.aborted).toBe(true);
+  });
+
+  it("rejects every waiter, with a signal or without, with the shared request's own failure", async () => {
+    const url = freshUrl();
+    const { calls } = abortableFetch();
+
+    const reads = [
+      fetchJsonCached(url, 60_000, 5_000, { signal: new AbortController().signal }),
+      fetchJsonCached(url, 60_000, 5_000),
+      fetchJsonCached(url, 60_000, 5_000, { signal: new AbortController().signal }),
+    ].map((read) => read.catch((e: unknown) => e));
+    calls[0]?.respond(new Response('busy', { status: 503 }));
+    const [a, b, c] = await Promise.all(reads);
+
+    expect(a).toBeInstanceOf(McpError);
+    expect((a as McpError).data).toMatchObject({ reason: 'statuspage_unavailable', status: 503 });
+    expect(b).toBe(a);
+    expect(c).toBe(a);
+    expect(calls).toHaveLength(1);
+    expect(fetchCacheStats().entries).toBe(0);
+  });
+
+  it("leaves no listener on the caller's signal once its reads settle", async () => {
+    const caller = new AbortController();
+    stubHosts({
+      'ok.example.com': () => Response.json({ page: 'ok' }),
+      'down.example.com': () => new Response('busy', { status: 503 }),
+    });
+
+    await fetchJsonCached('https://ok.example.com/x.json', 60_000, 5_000, {
+      signal: caller.signal,
+    });
+    await fetchJsonCached('https://ok.example.com/x.json', 60_000, 5_000, {
+      signal: caller.signal,
+    });
+    await fetchJsonCached('https://down.example.com/x.json', 60_000, 5_000, {
+      signal: caller.signal,
+    }).catch(() => undefined);
+
+    expect(getEventListeners(caller.signal, 'abort')).toEqual([]);
   });
 });

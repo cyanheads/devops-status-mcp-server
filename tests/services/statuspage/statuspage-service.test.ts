@@ -439,11 +439,11 @@ describe('StatuspageService', () => {
         });
         const service = new StatuspageService();
         const settled: string[] = [];
-        const read = (page: number, timeoutMs?: number) =>
-          service.fetchHistory(base, page, timeoutMs).catch((e: unknown) => {
+        const read = (page: number, options?: { timeoutMs: number }) =>
+          service.fetchHistory(base, page, options).catch((e: unknown) => {
             settled.push((e as McpError).message);
           });
-        const reads = Promise.all([read(1, 1200), read(2)]);
+        const reads = Promise.all([read(1, { timeoutMs: 1200 }), read(2)]);
 
         await vi.advanceTimersByTimeAsync(1200);
         expect(settled).toEqual([`Timed out after 1200ms fetching ${base}/history.json?page=1`]);

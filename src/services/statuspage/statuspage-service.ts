@@ -30,7 +30,7 @@ import {
  * unknown vendor fields survive. `toPlainText` then converts the body's update text
  * in place, so it is converted once per fetch and cached converted. `kind` names the
  * endpoint in the rejection, whose cause is the schema's verdict. `timeoutMs` replaces
- * the configured fetch timeout for this request.
+ * the configured fetch timeout for this request; `signal` is the caller's cancellation.
  */
 async function fetchEndpoint<T>(
   baseUrl: string,
@@ -38,24 +38,30 @@ async function fetchEndpoint<T>(
   schema: z.ZodType,
   kind: string,
   toPlainText: (body: T) => void,
-  timeoutMs?: number,
+  { signal, timeoutMs }: { signal?: AbortSignal; timeoutMs?: number },
 ): Promise<{ data: T; cached: boolean }> {
   const { cacheTtlMs, fetchTimeoutMs } = getServerConfig();
   const url = `${baseUrl}${path}`;
-  return await fetchCached<T>(url, cacheTtlMs, timeoutMs ?? fetchTimeoutMs, async (res) => {
-    const body: unknown = await res.json();
-    const verdict = schema.safeParse(body);
-    if (!verdict.success) {
-      throw serviceUnavailable(
-        `${url} did not return a valid Atlassian Statuspage ${kind} payload — ` +
-          `the response parsed as JSON but does not carry the expected Statuspage fields.`,
-        { reason: 'statuspage_unavailable', url },
-        { cause: verdict.error },
-      );
-    }
-    toPlainText(body as T);
-    return body as T;
-  });
+  return await fetchCached<T>(
+    url,
+    cacheTtlMs,
+    timeoutMs ?? fetchTimeoutMs,
+    async (res) => {
+      const body: unknown = await res.json();
+      const verdict = schema.safeParse(body);
+      if (!verdict.success) {
+        throw serviceUnavailable(
+          `${url} did not return a valid Atlassian Statuspage ${kind} payload — ` +
+            `the response parsed as JSON but does not carry the expected Statuspage fields.`,
+          { reason: 'statuspage_unavailable', url },
+          { cause: verdict.error },
+        );
+      }
+      toPlainText(body as T);
+      return body as T;
+    },
+    { signal },
+  );
 }
 
 /**
@@ -80,8 +86,15 @@ function convertUpdateBodies(incidents: readonly StatuspageIncident[] | undefine
   }
 }
 
+/**
+ * Every fetch takes the caller's cancellation as `signal`: once it aborts, no request is
+ * sent and the one in flight is abandoned, rejecting with the caller's abort.
+ */
 export class StatuspageService {
-  fetchSummary(baseUrl: string): Promise<{ data: StatuspageSummaryResponse; cached: boolean }> {
+  fetchSummary(
+    baseUrl: string,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<{ data: StatuspageSummaryResponse; cached: boolean }> {
     return fetchEndpoint<StatuspageSummaryResponse>(
       baseUrl,
       '/api/v2/summary.json',
@@ -91,21 +104,27 @@ export class StatuspageService {
         convertUpdateBodies(body.incidents);
         convertUpdateBodies(body.scheduled_maintenances);
       },
+      options,
     );
   }
 
-  fetchIncidents(baseUrl: string): Promise<{ data: StatuspageIncidentsResponse; cached: boolean }> {
+  fetchIncidents(
+    baseUrl: string,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<{ data: StatuspageIncidentsResponse; cached: boolean }> {
     return fetchEndpoint<StatuspageIncidentsResponse>(
       baseUrl,
       '/api/v2/incidents.json',
       StatuspageIncidentsResponseSchema,
       'incidents',
       (body) => convertUpdateBodies(body.incidents),
+      options,
     );
   }
 
   fetchScheduledMaintenances(
     baseUrl: string,
+    options: { signal?: AbortSignal } = {},
   ): Promise<{ data: StatuspageScheduledMaintenancesResponse; cached: boolean }> {
     return fetchEndpoint<StatuspageScheduledMaintenancesResponse>(
       baseUrl,
@@ -113,6 +132,7 @@ export class StatuspageService {
       StatuspageScheduledMaintenancesResponseSchema,
       'scheduled maintenances',
       (body) => convertUpdateBodies(body.scheduled_maintenances),
+      options,
     );
   }
 
@@ -127,7 +147,7 @@ export class StatuspageService {
   fetchHistory(
     baseUrl: string,
     page: number,
-    timeoutMs?: number,
+    options: { signal?: AbortSignal; timeoutMs?: number } = {},
   ): Promise<{ data: StatuspageHistoryResponse; cached: boolean }> {
     return fetchEndpoint<StatuspageHistoryResponse>(
       baseUrl,
@@ -139,7 +159,7 @@ export class StatuspageService {
           for (const record of month.incidents) record.message = htmlToText(record.message);
         }
       },
-      timeoutMs,
+      options,
     );
   }
 }

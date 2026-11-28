@@ -7,6 +7,7 @@
  * @module tests/services/statuspage/incident-history.test
  */
 
+import { serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import { createFetchMock } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { parseHistorySpan, readIncidentHistory } from '@/services/statuspage/incident-history.js';
@@ -297,6 +298,115 @@ describe('readIncidentHistory', () => {
       reachedFloor: false,
       readBackTo: '2026-04-01',
       gap: 'the 30-second limit on the read passed before history page 4',
+    });
+  });
+
+  /**
+   * The caller's cancellation is no gap (#105): the walk requests no later page, the page
+   * in flight is aborted with the caller's reason, and the read rejects with that reason.
+   */
+  describe("the caller's cancellation", () => {
+    const reason = new Error('caller cancelled');
+
+    /**
+     * Serve every page at once except `abortAt`, whose request aborts `caller` with
+     * `abortReason` from inside the fake and is then held: it rejects on its own abort,
+     * recording that abort's reason, or answers after 1 s, so a walk that never sees the
+     * caller's abort still finishes.
+     */
+    function serveArchiveAbortingAt(
+      abortAt: number,
+      caller: AbortController,
+      abortReason: unknown = reason,
+    ) {
+      const abortedWith: unknown[] = [];
+      http.route({
+        match: (request) => request.url.startsWith(`${base}/history.json?page=`),
+        respond: (request) => {
+          const page = Number(new URL(request.url).searchParams.get('page'));
+          if (page !== abortAt) return Response.json(historyPage(page));
+          caller.abort(abortReason);
+          return new Promise<Response>((resolve, reject) => {
+            const timer = setTimeout(() => resolve(Response.json(historyPage(page))), 1000);
+            request.signal.addEventListener(
+              'abort',
+              () => {
+                clearTimeout(timer);
+                abortedWith.push(request.signal.reason);
+                reject(request.signal.reason);
+              },
+              { once: true },
+            );
+          });
+        },
+      });
+      return abortedWith;
+    }
+
+    it.each([
+      ['page 1', 1],
+      ['page 2, mid-walk', 2],
+    ])(
+      'requests no page after an abort while %s is in flight, and rejects with it',
+      async (_label, abortAt) => {
+        const caller = new AbortController();
+        const abortedWith = serveArchiveAbortingAt(abortAt, caller);
+        const settled = readIncidentHistory(base, 'Etc/UTC', FLOOR, { signal: caller.signal }).then(
+          (walk) => walk,
+          (err: unknown) => err,
+        );
+        await vi.advanceTimersByTimeAsync(1000);
+
+        expect(await settled).toBe(reason);
+        expect(requested()).toEqual(pages(abortAt).map(pageUrl));
+        expect(abortedWith).toHaveLength(1);
+        expect(abortedWith[0]).toBe(reason);
+      },
+    );
+
+    it('rejects with an abort reason shaped like an upstream failure, never reading it as a gap', async () => {
+      // A failed page rejects with the same error class, so only the caller's signal tells them apart.
+      const upstreamShaped = serviceUnavailable('The caller gave up on the status page.', {
+        reason: 'statuspage_unavailable',
+      });
+      const caller = new AbortController();
+      const abortedWith = serveArchiveAbortingAt(2, caller, upstreamShaped);
+      const settled = readIncidentHistory(base, 'Etc/UTC', FLOOR, { signal: caller.signal }).then(
+        (walk) => walk,
+        (err: unknown) => err,
+      );
+      await vi.advanceTimersByTimeAsync(1000);
+
+      expect(await settled).toBe(upstreamShaped);
+      expect(requested()).toEqual(pages(2).map(pageUrl));
+      expect(abortedWith).toEqual([upstreamShaped]);
+    });
+
+    it('sends no request when the signal is already aborted', async () => {
+      serveArchive(0);
+      const caller = new AbortController();
+      caller.abort(reason);
+
+      await expect(
+        readIncidentHistory(base, 'Etc/UTC', FLOOR, { signal: caller.signal }),
+      ).rejects.toBe(reason);
+      expect(requested()).toEqual([]);
+    });
+
+    it('keeps a page timeout a gap, worded as a timeout, while the caller is live', async () => {
+      const aborted = serveArchive(9000);
+      const pending = readIncidentHistory(base, 'Etc/UTC', FLOOR, {
+        signal: new AbortController().signal,
+      });
+      await vi.advanceTimersByTimeAsync(8000);
+
+      expect(await pending).toEqual({
+        records: [],
+        reachedFloor: false,
+        readBackTo: null,
+        gap: `history page 1 failed: Timed out after 8000ms fetching ${pageUrl(1)}`,
+      });
+      expect(aborted).toEqual([1]);
     });
   });
 });

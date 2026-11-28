@@ -285,7 +285,10 @@ export function mapAwsSummary(events: AwsEvent[], target: AwsTarget): Statuspage
 
 // --- Fetchers ---
 
-function fetchRaw(): Promise<{ data: AwsEvent[]; cached: boolean }> {
+/** The event feed; `signal` is the caller's cancellation. */
+function fetchRaw(options: {
+  signal?: AbortSignal;
+}): Promise<{ data: AwsEvent[]; cached: boolean }> {
   const { cacheTtlMs, fetchTimeoutMs } = getServerConfig();
   return fetchCached<AwsEvent[]>(
     AWS_CURRENT_EVENTS_URL,
@@ -301,20 +304,23 @@ function fetchRaw(): Promise<{ data: AwsEvent[]; cached: boolean }> {
       }
       return body as AwsEvent[];
     },
+    options,
   );
 }
 
 export async function fetchAwsSummary(
   target: AwsTarget,
+  options: { signal?: AbortSignal } = {},
 ): Promise<{ data: StatuspageSummaryResponse; cached: boolean }> {
-  const { data, cached } = await fetchRaw();
+  const { data, cached } = await fetchRaw(options);
   return { data: mapAwsSummary(data, target), cached };
 }
 
 export async function fetchAwsIncidents(
   target: AwsTarget,
+  options: { signal?: AbortSignal } = {},
 ): Promise<{ data: StatuspageIncidentsResponse; cached: boolean }> {
-  const { data, cached } = await fetchRaw();
+  const { data, cached } = await fetchRaw(options);
   return {
     data: { page: buildPage(target), incidents: data.map((e) => mapAwsEvent(e, target)) },
     cached,

@@ -16,10 +16,17 @@
  * in-flight record is dropped when that request settles, so the cache alone decides
  * what outlives it.
  *
+ * Each caller passes its own cancellation signal. An aborted caller rejects with its
+ * signal's reason and stops waiting, while the shared request goes on for the others.
+ * That request never follows any one caller's signal: it ends on its own timeout, or
+ * is aborted once no caller is left waiting on it, storing nothing and dropping its
+ * in-flight record at that moment.
+ *
  * Every transport failure — network error, timeout, non-2xx, oversized or
  * unparseable body — leaves here as a `ServiceUnavailable` carrying
  * `reason: 'statuspage_unavailable'`, so the tools' declared error contract is
- * populated without the pure handlers catching anything.
+ * populated without the pure handlers catching anything. A caller's abort is no
+ * transport failure and reaches that caller as its own reason.
  * @module utils/cached-fetch
  */
 
@@ -59,11 +66,22 @@ interface CacheEntry {
 const CACHE = new Map<string, CacheEntry>();
 let cacheBytes = 0;
 
+/** One upstream read in flight, shared by every caller of its key. */
+interface SharedRequest<T> {
+  /** Aborts the read; fired by the last waiter to abort. */
+  readonly release: AbortController;
+  /** Settles with the read's value or its transport failure. */
+  readonly request: Promise<T>;
+  /** Callers waiting on `request` that have not aborted. */
+  waiters: number;
+}
+
 /**
- * Requests in flight, keyed like {@link CACHE}. Only the request that created a record
- * removes it, on settle, so a key holds at most one record at a time.
+ * Requests in flight, keyed like {@link CACHE}. A record leaves when its request settles
+ * or when its last waiter aborts, and each removal checks it is removing its own record:
+ * a released request that settles after a newer one took its key leaves that one in place.
  */
-const IN_FLIGHT = new Map<string, Promise<unknown>>();
+const IN_FLIGHT = new Map<string, SharedRequest<unknown>>();
 
 function cacheKey(url: string): string {
   return URL.parse(url)?.href ?? url;
@@ -168,6 +186,8 @@ async function fetchFollowingSafeRedirects(url: string, init: RequestInit): Prom
   let current = url;
 
   for (let hop = 0; ; hop++) {
+    // An abort while the previous hop's Location was being checked sends no further request.
+    init.signal?.throwIfAborted();
     const res = await fetch(current, { ...init, redirect: 'manual' });
     if (!(res.status >= 300 && res.status < 400)) return res;
 
@@ -218,40 +238,105 @@ async function fetchFollowingSafeRedirects(url: string, init: RequestInit): Prom
  * at most what is left of that request's timeout and receives the same value by
  * reference, reported `cached: false`, or the same error. A failed request caches
  * nothing, and the next call starts a new one.
+ *
+ * `signal` is the caller's cancellation. Already aborted, the call rejects with its
+ * reason without reading the cache or sending anything. Aborted while the call waits,
+ * the caller rejects at once with that reason; the request goes on for any other
+ * caller waiting on it, and is aborted once none is left.
  */
 export async function fetchCached<T>(
   url: string,
   ttlMs: number,
   timeoutMs: number,
   parse: (res: Response) => Promise<T>,
+  { signal }: { signal?: AbortSignal | undefined } = {},
 ): Promise<{ data: T; cached: boolean }> {
+  signal?.throwIfAborted();
   const key = cacheKey(url);
   const cached = cacheGet<T>(key);
   if (cached !== null) return { data: cached, cached: true };
 
-  let request = IN_FLIGHT.get(key) as Promise<T> | undefined;
-  if (request === undefined) {
-    request = fetchAndCache(url, key, ttlMs, timeoutMs, parse).finally(() => {
-      IN_FLIGHT.delete(key);
-    });
-    IN_FLIGHT.set(key, request);
-  }
-  return { data: await request, cached: false };
+  const shared =
+    (IN_FLIGHT.get(key) as SharedRequest<T> | undefined) ??
+    startRequest(url, key, ttlMs, timeoutMs, parse);
+  return { data: await waitFor(shared, key, signal), cached: false };
 }
 
-/** One upstream read of `url`: fetch, bounded read, parse, then store the value under `key`. */
+/** Start the one read of `key` and record it in flight until it settles or is released. */
+function startRequest<T>(
+  url: string,
+  key: string,
+  ttlMs: number,
+  timeoutMs: number,
+  parse: (res: Response) => Promise<T>,
+): SharedRequest<T> {
+  const release = new AbortController();
+  const shared: SharedRequest<T> = {
+    release,
+    waiters: 0,
+    request: fetchAndCache(url, key, ttlMs, timeoutMs, parse, release.signal).finally(() => {
+      if (IN_FLIGHT.get(key) === shared) IN_FLIGHT.delete(key);
+    }),
+  };
+  IN_FLIGHT.set(key, shared);
+  return shared;
+}
+
+/**
+ * One caller's wait on `shared`. Without a signal the caller waits for the request to
+ * settle. With one, an abort rejects this caller at once with `signal.reason`, and the
+ * last waiter to abort drops the in-flight record and aborts the request with that reason.
+ */
+function waitFor<T>(
+  shared: SharedRequest<T>,
+  key: string,
+  signal: AbortSignal | undefined,
+): Promise<T> {
+  shared.waiters++;
+  if (signal === undefined) return shared.request;
+
+  return new Promise<T>((resolve, reject) => {
+    const detach = () => {
+      reject(signal.reason);
+      if (--shared.waiters > 0) return;
+      if (IN_FLIGHT.get(key) === shared) IN_FLIGHT.delete(key);
+      shared.release.abort(signal.reason);
+    };
+    shared.request.then(
+      (value) => {
+        signal.removeEventListener('abort', detach);
+        resolve(value);
+      },
+      (err: unknown) => {
+        signal.removeEventListener('abort', detach);
+        reject(err);
+      },
+    );
+    // The first caller's signal can abort during the request's synchronous start, before this runs.
+    if (signal.aborted) detach();
+    else signal.addEventListener('abort', detach, { once: true });
+  });
+}
+
+/**
+ * One upstream read of `url`: fetch, bounded read, parse, then store the value under `key`.
+ * It ends on its own `timeoutMs` deadline or when `release` aborts. The deadline keeps its
+ * own controller beside the combined signal, so a timeout is told apart from a release by
+ * that controller's signal, never by the combined one.
+ */
 async function fetchAndCache<T>(
   url: string,
   key: string,
   ttlMs: number,
   timeoutMs: number,
   parse: (res: Response) => Promise<T>,
+  release: AbortSignal,
 ): Promise<T> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const deadline = new AbortController();
+  const timer = setTimeout(() => deadline.abort(), timeoutMs);
   try {
     const res = await fetchFollowingSafeRedirects(url, {
-      signal: controller.signal,
+      signal: AbortSignal.any([release, deadline.signal]),
       headers: { Accept: 'application/json' },
     });
     if (!res.ok) {
@@ -276,12 +361,14 @@ async function fetchAndCache<T>(
       );
     }
 
+    // A request every waiter has left stores nothing, even once its read completed.
+    release.throwIfAborted();
     cacheSet(key, data, ttlMs);
     return data;
   } catch (err) {
     if (err instanceof McpError) throw err;
     throw serviceUnavailable(
-      controller.signal.aborted
+      deadline.signal.aborted
         ? `Timed out after ${timeoutMs}ms fetching ${url}`
         : `Could not reach ${url}: ${(err as Error).message}`,
       { reason: 'statuspage_unavailable', url },

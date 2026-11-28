@@ -344,38 +344,51 @@ export function mapStatusioScheduledMaintenances(
 
 // --- Fetchers ---
 
-function fetchRaw(pageId: string): Promise<{ data: StatusioResponse; cached: boolean }> {
+/** The page's Public Status API document; `signal` is the caller's cancellation. */
+function fetchRaw(
+  pageId: string,
+  options: { signal?: AbortSignal },
+): Promise<{ data: StatusioResponse; cached: boolean }> {
   const { cacheTtlMs, fetchTimeoutMs } = getServerConfig();
   const url = `${STATUSIO_API_BASE}${pageId}`;
-  return fetchCached<StatusioResponse>(url, cacheTtlMs, fetchTimeoutMs, async (res) => {
-    const body: unknown = await res.json();
-    if (!ResponseEnvelopeSchema.safeParse(body).success) {
-      throw serviceUnavailable(
-        `${url} returned a body without the result.status_overall object and result.status list the Status.io Public Status API publishes.`,
-        { reason: 'statuspage_unavailable', url },
-      );
-    }
-    return body as StatusioResponse;
-  });
+  return fetchCached<StatusioResponse>(
+    url,
+    cacheTtlMs,
+    fetchTimeoutMs,
+    async (res) => {
+      const body: unknown = await res.json();
+      if (!ResponseEnvelopeSchema.safeParse(body).success) {
+        throw serviceUnavailable(
+          `${url} returned a body without the result.status_overall object and result.status list the Status.io Public Status API publishes.`,
+          { reason: 'statuspage_unavailable', url },
+        );
+      }
+      return body as StatusioResponse;
+    },
+    options,
+  );
 }
 
 export async function fetchStatusioSummary(
   target: StatusioTarget,
+  options: { signal?: AbortSignal } = {},
 ): Promise<{ data: StatuspageSummaryResponse; cached: boolean }> {
-  const { data, cached } = await fetchRaw(target.statusio_page_id);
+  const { data, cached } = await fetchRaw(target.statusio_page_id, options);
   return { data: mapStatusioSummary(data, target), cached };
 }
 
 export async function fetchStatusioIncidents(
   target: StatusioTarget,
+  options: { signal?: AbortSignal } = {},
 ): Promise<{ data: StatuspageIncidentsResponse; cached: boolean }> {
-  const { data, cached } = await fetchRaw(target.statusio_page_id);
+  const { data, cached } = await fetchRaw(target.statusio_page_id, options);
   return { data: mapStatusioIncidents(data, target), cached };
 }
 
 export async function fetchStatusioScheduledMaintenances(
   target: StatusioTarget,
+  options: { signal?: AbortSignal } = {},
 ): Promise<{ data: StatuspageScheduledMaintenancesResponse; cached: boolean }> {
-  const { data, cached } = await fetchRaw(target.statusio_page_id);
+  const { data, cached } = await fetchRaw(target.statusio_page_id, options);
   return { data: mapStatusioScheduledMaintenances(data, target), cached };
 }

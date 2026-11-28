@@ -1,6 +1,6 @@
 # devops-status-mcp-server - Directory Structure
 
-Generated on: 2026-11-16 09:50:46
+Generated on: 2026-11-28 03:46:40
 
 ```text
 devops-status-mcp-server/
@@ -27,6 +27,7 @@ devops-status-mcp-server/
 │   ├── 0.1.x/
 │   ├── 0.10.x/
 │   ├── 0.11.x/
+│   ├── 0.12.x/
 │   ├── 0.2.x/
 │   ├── 0.3.x/
 │   ├── 0.4.x/
@@ -301,6 +302,7 @@ devops-status-mcp-server/
 │   │   │   │   ├── twilio-history-p3.json
 │   │   │   │   ├── twilio-history-p4.json
 │   │   │   │   ├── twilio-incidents.json
+│   │   │   │   ├── twilio-scheduled-maintenances-20261127.json
 │   │   │   │   └── twilio-scheduled-maintenances.json
 │   │   │   ├── incident-history.test.ts
 │   │   │   └── statuspage-service.test.ts

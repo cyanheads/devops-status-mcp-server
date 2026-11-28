@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.12.0](changelog/0.12.x/0.12.0.md) — 2026-11-27 · ⚠️ Breaking
+
+devops_get_incidents pages by limit alone and takes an updates selector in place of full_updates and updates_omitted. A cancelled call stops fetching, domains entries are echoed without credentials, and a Statuspage maintenance list at its 50-window ceiling says so.
+
 ## [0.11.2](changelog/0.11.x/0.11.2.md) — 2026-11-16
 
 incident.io-hosted pages (supabase, clerk, openai, and five more) are read through their own page feed instead of the 25-record compatible API. A raw URL that serves no Statuspage API fails as non-retryable statuspage_not_found, and concurrent reads of one URL share one request.

@@ -249,10 +249,10 @@ describe('devopsCheckDns', () => {
     expect(result.isError).toBeFalsy();
     const [entries] = _mockCheckDomains.mock.lastCall as [Array<Record<string, unknown>>];
     expect(entries.slice(0, 2)).toEqual([
-      { kind: 'host', input: 'https://example.com/login', host: 'example.com', port: null },
-      { kind: 'host', input: 'Example.com:443', host: 'example.com', port: null },
+      { kind: 'host', host: 'example.com', port: null, echo: 'example.com' },
+      { kind: 'host', host: 'example.com', port: null, echo: 'example.com' },
     ]);
-    expect(entries[2]).toMatchObject({ kind: 'invalid', input: '1.1.1.1' });
+    expect(entries[2]).toMatchObject({ kind: 'invalid', echo: '1.1.1.1' });
   });
 
   it('declares no invalid_domain error, since no entry fails the call (#68)', () => {
@@ -264,6 +264,23 @@ describe('devopsCheckDns', () => {
     expect(domains).toContain('a scheme, port, path, query, or fragment is dropped');
     expect(domains).toContain('a trailing dot and underscore labels are kept');
     expect(domains).toContain('gets its own result with "error" set and is never queried');
+  });
+
+  it('describes the echo of an entry as the name it reads as, or masked (#107)', () => {
+    const output = devopsCheckDns.output.shape;
+    const domain = output.results.element.shape.domain.description ?? '';
+    const deferred = output.deferred_domains.description ?? '';
+    expect(devopsCheckDns.input.shape.domains.description).toContain(
+      'come back unqueried in deferred_domains, each as the name it reads as',
+    );
+    expect(domain).toContain(
+      'the submitted string with any user name and password, query, and fragment each replaced by "***"',
+    );
+    expect(deferred).toContain('Each comes back as the name it reads as');
+    expect(deferred).toContain('each replaced by "***"');
+    for (const text of [domain, deferred, devopsCheckDns.input.shape.domains.description ?? '']) {
+      expect(text).not.toMatch(/verbatim|exactly as sent|as given/);
+    }
   });
 
   it('throws target_blocked for a blocked resolver IP', async () => {
@@ -490,7 +507,7 @@ describe('devopsCheckDns', () => {
   describe('empty resolvers / record_types (#48)', () => {
     const DEFAULT_TYPES = ['A', 'AAAA', 'MX', 'TXT'];
     const DEFAULT_RESOLVERS = ['8.8.8.8', '1.1.1.1', '9.9.9.9'];
-    const GITHUB = [{ kind: 'host', input: 'github.com', host: 'github.com', port: null }];
+    const GITHUB = [{ kind: 'host', host: 'github.com', port: null, echo: 'github.com' }];
     const LIVE = expect.any(AbortSignal);
 
     async function callWith(args: Record<string, unknown>) {
@@ -538,7 +555,7 @@ describe('devopsCheckDns', () => {
   });
 
   describe('input bounds (#69)', () => {
-    type Entry = { kind: 'host'; host: string } | { kind: 'invalid'; input: string };
+    type Entry = { kind: 'host'; host: string } | { kind: 'invalid'; echo: string };
     type Structured = {
       results: DnsResult[];
       deferred_domains: string[];
@@ -554,7 +571,7 @@ describe('devopsCheckDns', () => {
       _mockCheckDomains.mockImplementation(async (entries: Entry[]) =>
         entries.map((e) => ({
           ...CLEAN_DNS_RESULT,
-          domain: e.kind === 'host' ? e.host : e.input,
+          domain: e.kind === 'host' ? e.host : e.echo,
         })),
       );
       return _mockCheckDomains;
@@ -585,19 +602,35 @@ describe('devopsCheckDns', () => {
     const names = (count: number, from = 1) =>
       Array.from({ length: count }, (_, i) => `d${from + i}.example.com`);
 
-    it('queries the first 10 domains and returns the rest verbatim in deferred_domains', async () => {
-      const domains = [...names(10), ' D11.Example.com/path '];
+    it('queries the first 10 domains and returns the rest as the names they read as (#107)', async () => {
+      const domains = [
+        ...names(10),
+        'https://Example.com/a?token=abc',
+        'HTTP://GitHub.com:443/',
+        'https://user:pw@example.com/#access_token=xyz',
+        'https://bad_-.com-/?token=abc',
+      ];
       const { result, structured, entries, text } = await call({ domains });
 
       expect(result.isError).toBeFalsy();
-      expect(entries.map((e) => (e.kind === 'host' ? e.host : e.input))).toEqual(names(10));
+      expect(entries.map((e) => (e.kind === 'host' ? e.host : e.echo))).toEqual(names(10));
       expect(structured.results.map((r) => r.domain)).toEqual(names(10));
-      expect(structured.deferred_domains).toEqual([' D11.Example.com/path ']);
+      expect(structured.deferred_domains).toEqual([
+        'example.com',
+        'github.com',
+        'https://***@example.com/#***',
+        'https://bad_-.com-/?***',
+      ]);
       const notice =
-        'Only the first 10 of 11 domains were queried (10 per call); resend the 1 in deferred_domains in another call.';
+        'Only the first 10 of 14 domains were queried (10 per call); resend the 4 in deferred_domains in another call.';
       expect(structured.notice).toBe(notice);
       expect(text.split(notice)).toHaveLength(2);
-      expect(text).toContain(' D11.Example.com/path ');
+      expect(text).toContain(
+        '**Deferred domains (not queried):** `example.com`, `github.com`, `https://***@example.com/#***`, `https://bad_-.com-/?***`',
+      );
+      for (const surface of [JSON.stringify(structured), text]) {
+        expect(surface).not.toMatch(/token|user:|:pw|\/a\?/);
+      }
     });
 
     it('lets an invalid entry within the first 10 take a slot as its own row', async () => {
@@ -605,7 +638,7 @@ describe('devopsCheckDns', () => {
       const { structured, entries } = await call({ domains });
 
       expect(entries).toHaveLength(10);
-      expect(entries[0]).toMatchObject({ kind: 'invalid', input: '1.1.1.1' });
+      expect(entries[0]).toMatchObject({ kind: 'invalid', echo: '1.1.1.1' });
       expect(structured.results[0]!.domain).toBe('1.1.1.1');
       expect(structured.deferred_domains).toEqual(['d10.example.com']);
     });
@@ -892,10 +925,10 @@ describe('devopsCheckDns', () => {
       expect(line!.split('⟨code_inline:')).toHaveLength(3);
     });
 
-    it("reads the caller's own entries back as sent: heading, error, and deferred lists", async () => {
+    it("reads the caller's own entries back as echoed: heading, error, and deferred lists", async () => {
       type Entry =
         | { kind: 'host'; host: string }
-        | { kind: 'invalid'; input: string; error: string };
+        | { kind: 'invalid'; echo: string; error: string };
       const { _mockCheckDomains } = (await import('@/services/dns/dns-service.js')) as unknown as {
         _mockCheckDomains: ReturnType<typeof vi.fn>;
       };
@@ -904,11 +937,12 @@ describe('devopsCheckDns', () => {
         entries.map((e) =>
           e.kind === 'host'
             ? { ...CLEAN_DNS_RESULT, domain: e.host }
-            : { ...REJECTED_DNS_RESULT, domain: e.input, error: e.error },
+            : { ...REJECTED_DNS_RESULT, domain: e.echo, error: e.error },
         ),
       );
+      // Entries that are not domain names, so each comes back in its own shape.
       const rejected = '*a* [l](https://e.x) b';
-      const deferred = ['*deferred* `x`', ' both ', '[x](y) <b>'];
+      const deferred = ['*deferred* `x`', ' both sides ', '[x](y) <b>'];
       const result = await runToolContract(devopsCheckDns, {
         domains: [
           rejected,

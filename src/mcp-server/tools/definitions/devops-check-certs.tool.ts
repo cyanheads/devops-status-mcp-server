@@ -38,7 +38,7 @@ export const devopsCheckCerts = tool('devops_check_certs', {
       .min(1)
       .max(DOMAINS_MAX)
       .describe(
-        'Hosts to inspect. The first 10 entries are inspected; up to 100 are accepted, and entries past the 10th come back uninspected and verbatim in deferred_domains, to resend in another call. Each entry is read as one host: surrounding whitespace and letter case are ignored, a scheme, path, query, or fragment is dropped, an internationalized name is converted to its ASCII form ("münchen.de" → "xn--mnchen-3ya.de"), and a port written on the entry is used for that entry in place of "port". An entry with no single host — a user name before "@", a bad port, or a malformed label — gets its own result with status "error" and is never connected to; the other entries still run.',
+        'Hosts to inspect. The first 10 entries are inspected; up to 100 are accepted, and entries past the 10th come back uninspected in deferred_domains, each as the host it reads as, followed by the port when the entry wrote one, to resend in another call. Each entry is read as one host: surrounding whitespace and letter case are ignored, a scheme, path, query, or fragment is dropped, an internationalized name is converted to its ASCII form ("münchen.de" → "xn--mnchen-3ya.de"), and a port written on the entry is used for that entry in place of "port". An entry with no single host — a user name before "@", a bad port, or a malformed label — gets its own result with status "error" and is never connected to; the other entries still run.',
       ),
     port: z
       .number()
@@ -70,7 +70,7 @@ export const devopsCheckCerts = tool('devops_check_certs', {
             domain: z
               .string()
               .describe(
-                'The host that was inspected, as read from the submitted entry (lowercase, ASCII, no scheme, port, or path; an IPv6 address without brackets). For an entry with no single host, the submitted string as given.',
+                'The host that was inspected, as read from the submitted entry (lowercase, ASCII, no scheme, port, or path; an IPv6 address without brackets). For an entry with no single host, the submitted string with any user name and password, query, and fragment each replaced by "***".',
               ),
             port: z
               .number()
@@ -152,9 +152,15 @@ export const devopsCheckCerts = tool('devops_check_certs', {
       )
       .describe('Per-domain certificate inspection results.'),
     deferred_domains: z
-      .array(z.string().describe('A submitted host entry, exactly as sent.'))
+      .array(
+        z
+          .string()
+          .describe(
+            'A host entry not inspected on this call: the host it reads as, followed by the port when the entry wrote one, or, for an entry with no single host, the entry with its user name, password, query, and fragment masked.',
+          ),
+      )
       .describe(
-        'Host entries past the first 10, not inspected on this call, verbatim and in input order. Resend them in another call. Empty when every entry was inspected.',
+        'Host entries past the first 10, not inspected on this call, in input order. Each comes back as the host it reads as (lowercase, ASCII, no scheme or path), followed by the port when the entry wrote one ("example.com:8443", "[2606:4700:4700::1111]:853"), so a resent entry keeps its port; or, for an entry with no single host, as the submitted string with any user name and password, query, and fragment each replaced by "***". Resend them in another call. Empty when every entry was inspected.',
       ),
   }),
 
@@ -173,10 +179,13 @@ export const devopsCheckCerts = tool('devops_check_certs', {
    */
 
   async handler(input, ctx) {
-    // The raw entries are split before normalization, so an entry with no single host takes
-    // its slot as an error row and a deferred entry comes back exactly as sent.
-    const domains = splitBatch(input.domains, DOMAINS_PER_CALL);
-    const entries = domains.served.map((domain) => normalizeDomainInput(domain, 'tls'));
+    // Every entry is split by its input position, so one with no single host takes its slot as
+    // an error row; a deferred entry comes back as it reads, port included (masked when invalid).
+    const domains = splitBatch(
+      input.domains.map((domain) => normalizeDomainInput(domain, 'tls')),
+      DOMAINS_PER_CALL,
+    );
+    const entries = domains.served;
     const timeout = clampMax('timeout_ms', input.timeout_ms, TIMEOUT_MAX_MS);
     const certService = getCertService();
     const results = await certService.checkDomains(entries, input.port, timeout.value, ctx.signal);
@@ -206,7 +215,7 @@ export const devopsCheckCerts = tool('devops_check_certs', {
       ...(domains.deferred.length > 0 ? { deferredDomains: domains.deferred.length } : {}),
     });
 
-    return { results, deferred_domains: domains.deferred };
+    return { results, deferred_domains: domains.deferred.map((entry) => entry.echo) };
   },
 
   format: (result) => {

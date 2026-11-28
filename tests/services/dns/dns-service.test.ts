@@ -606,24 +606,38 @@ describe('DnsService', () => {
 
   describe('a domain rejected before any query (#45)', () => {
     const INVALID_SENTENCE =
-      '"user@example.com" has a user name before "@", so it reads as an email address or a credential rather than a host. Pass a domain name ("example.com"); a URL or a host:port is reduced to its host.';
+      '"https://***@example.com/?***" has a user name before "@", so it reads as an email address or a credential rather than a host. Pass a domain name ("example.com"); a URL or a host:port is reduced to its host.';
 
-    it('renders the failure once through devops_check_dns', async () => {
+    it('renders the failure once through devops_check_dns, its user name and query masked (#107)', async () => {
       const result = await runToolContract(devopsCheckDns, {
-        domains: ['user@example.com'],
+        domains: ['https://user:secret@example.com/?t=1', 'https://bad_-.com-/?token=abc'],
         record_types: ['A'],
         timeout_ms: 1000,
       });
 
       expect(result.isError).toBeFalsy();
       const structured = result.structuredContent as { results: DnsResult[] };
-      expect(structured.results[0]!.flags).toEqual([]);
-      expect(structured.results[0]!.error).toBe(INVALID_SENTENCE);
+      const [credentials, badLabel] = structured.results;
+      expect(credentials!.domain).toBe('https://***@example.com/?***');
+      expect(credentials!.flags).toEqual([]);
+      expect(credentials!.error).toBe(INVALID_SENTENCE);
+      expect(badLabel!.domain).toBe('https://bad_-.com-/?***');
+      expect(badLabel!.error).toMatch(
+        /^"https:\/\/bad_-\.com-\/\?\*\*\*" is not a valid host name: /,
+      );
 
-      const text = readableContent(result.content);
+      const lines = readableContent(result.content).split('\n');
+      expect(lines).toContain('❌ https://***@example.com/?***');
+      expect(lines).toContain(`Error: ${INVALID_SENTENCE}`);
+      expect(lines).toContain('❌ https://bad_-.com-/?***');
+      expect(lines).toContain(`Error: ${badLabel!.error}`);
+      const text = lines.join('\n');
       expect(text.split(INVALID_SENTENCE)).toHaveLength(2);
       expect(text).not.toContain('Flags:');
       expect(text).not.toContain('Resolver results:');
+      for (const surface of [JSON.stringify(structured), text]) {
+        expect(surface).not.toMatch(/user:|secret|t=1|token/);
+      }
     });
 
     it('queries the default resolvers and record types for empty arrays (#48)', async () => {
@@ -1186,38 +1200,40 @@ describe('DnsService through the wire client (#64, #70)', () => {
       expect(s.received.map((q) => q.name)).toEqual(['xn--mnchen-3ya.de']);
     });
 
-    it('reports each entry with no domain name in its own row and queries the rest', async () => {
+    it('reports each entry with no domain name in its own row, masked, and queries the rest', async () => {
       const s = await serveEntries();
-      const domains = [
-        'example.com',
-        'user@example.com',
-        ' ',
-        '-bad.com',
-        'example.com:99999',
-        '1.1.1.1',
-        'https://10.0.0.1/',
-        'https://169.254.169.254/latest/meta-data',
-        'http://0x7f.1:8080/',
-        '[::1]:443',
+      // [entry, its row's domain]: as sent, with a user name, password, query, or fragment masked.
+      const invalid: Array<[string, string]> = [
+        ['user@example.com', '***@example.com'],
+        ['https://user:secret@example.com/?t=1', 'https://***@example.com/?***'],
+        [' ', ' '],
+        ['https://bad_-.com-/?token=abc', 'https://bad_-.com-/?***'],
+        ['example.com:99999', 'example.com:99999'],
+        ['1.1.1.1', '1.1.1.1'],
+        ['https://10.0.0.1/', 'https://10.0.0.1/'],
+        ['http://0x7f.1:8080/', 'http://0x7f.1:8080/'],
+        ['[::1]:443', '[::1]:443'],
       ];
+      const domains = ['example.com', ...invalid.map(([raw]) => raw)];
       const results = await check(s, domains, ['A']);
 
       expect(results).toHaveLength(domains.length);
       expect(results[0]!.records.A).toEqual(['192.0.2.1']);
-      for (const [i, raw] of domains.entries()) {
-        if (i === 0) continue;
-        expect(results[i]).toMatchObject({
-          domain: raw,
+      for (const [i, [, echo]] of invalid.entries()) {
+        const row = results[i + 1]!;
+        expect(row).toMatchObject({
+          domain: echo,
           records: {},
           records_source: null,
           resolver_results: [],
           propagation_discrepancies: [],
           flags: [],
         });
-        expect(results[i]!.error).toContain(JSON.stringify(raw));
-        expect(results[i]!.error).toContain('Pass a domain name ("example.com")');
+        expect(row.error!.startsWith(`${JSON.stringify(echo)} `)).toBe(true);
+        expect(row.error).toContain('Pass a domain name ("example.com")');
+        expect(row.error).not.toMatch(/user@|user:|secret|t=1|token/);
       }
-      expect(results[5]!.error).toContain('is an IP address');
+      expect(results[6]!.error).toContain('is an IP address');
       expect(s.received.every((q) => q.name === 'example.com')).toBe(true);
     });
   });

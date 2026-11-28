@@ -669,26 +669,61 @@ describe('devops_check_certs domains entries (#68)', () => {
     expect(text).toContain('[`2606:4700:4700::1111`]:443 — ok');
   });
 
-  it('reports each entry with no host reading in its own row and checks the rest', async () => {
-    const domains = ['example.com', 'user@example.com', ' ', '-bad.com', 'example.com:99999'];
-    const results = await check({ domains });
+  it('reports each entry with no host reading in its own row, masked, and checks the rest', async () => {
+    // [entry, its row's domain]: as sent, with a user name, password, query, or fragment masked.
+    const invalid: Array<[string, string]> = [
+      ['user@example.com', '***@example.com'],
+      ['https://user:secret@example.com:8443/?t=1#f', 'https://***@example.com:8443/?***#***'],
+      [' ', ' '],
+      ['-bad.com', '-bad.com'],
+      ['https://bad_-.com-/?token=abc', 'https://bad_-.com-/?***'],
+      ['example.com:99999', 'example.com:99999'],
+    ];
+    const results = await check({ domains: ['example.com', ...invalid.map(([raw]) => raw)] });
 
-    expect(results).toHaveLength(5);
+    expect(results).toHaveLength(invalid.length + 1);
     expect(results[0]).toMatchObject({ domain: 'example.com', status: 'ok' });
-    for (const [i, raw] of domains.entries()) {
-      if (i === 0) continue;
-      expect(results[i]).toMatchObject({
-        domain: raw,
+    for (const [i, [, echo]] of invalid.entries()) {
+      const row = results[i + 1]!;
+      expect(row).toMatchObject({
+        domain: echo,
         port: 443,
         status: 'error',
         cert: null,
         tls: null,
         flags: [],
       });
-      expect(results[i]!.error).toContain(JSON.stringify(raw));
-      expect(results[i]!.error).toContain('Pass a hostname ("example.com")');
+      expect(row.error!.startsWith(`${JSON.stringify(echo)} `)).toBe(true);
+      expect(row.error).toContain('Pass a hostname ("example.com")');
+      expect(row.error).not.toMatch(/user@|user:|secret|t=1|token/);
     }
     expect(connectCalls.map((c) => c.host)).toEqual(['example.com']);
+  });
+
+  it('returns an entry with credentials or a query masked on both surfaces (#107)', async () => {
+    const result = await runToolContract(devopsCheckCerts, {
+      domains: ['https://user:secret@example.com/?t=1', 'https://bad_-.com-/?token=abc'],
+    });
+    expect(result.isError).toBeFalsy();
+    const [credentials, badLabel] = (result.structuredContent as { results: CertResult[] }).results;
+    expect(credentials!.domain).toBe('https://***@example.com/?***');
+    expect(credentials!.error).toBe(
+      '"https://***@example.com/?***" has a user name before "@", so it reads as an email address or a credential rather than a host. Pass a hostname ("example.com"), a host with a port ("example.com:8443"), a URL ("https://example.com/path"), or an IP address.',
+    );
+    expect(badLabel!.domain).toBe('https://bad_-.com-/?***');
+    expect(badLabel!.error).toMatch(
+      /^"https:\/\/bad_-\.com-\/\?\*\*\*" is not a valid host name: /,
+    );
+
+    const lines = readableContent(result.content).split('\n');
+    expect(lines).toContain('❌ https://***@example.com/?***:443 — error');
+    expect(lines).toContain(`Error: ${credentials!.error}`);
+    expect(lines).toContain('❌ https://bad_-.com-/?***:443 — error');
+    expect(lines).toContain(`Error: ${badLabel!.error}`);
+    for (const surface of [JSON.stringify(result.structuredContent), lines.join('\n')]) {
+      expect(surface).not.toMatch(/user:|secret|t=1|token/);
+    }
+    expect(connectCalls).toEqual([]);
   });
 
   it('runs the SSRF guard on the normalized address and never connects to it', async () => {

@@ -1,7 +1,9 @@
 /**
  * @fileoverview Shared over-cap handling for tool inputs. Batch inputs (`vendors`,
  * `domains`, `resolvers`) serve their first N entries in input order and return the
- * rest verbatim for the caller to resend; output and wait bounds (`limit`,
+ * rest, in input order, for the caller to resend — each in the form its tool echoes
+ * it (a resolver as sent, a raw vendor URL at its origin and path, a domain as the
+ * host it reads as or masked when invalid); output and wait bounds (`limit`,
  * `component_limit`, `timeout_ms`) clamp to the bound. Both report what
  * happened in one notice wording shared across tools.
  * @module utils/input-bounds
@@ -9,7 +11,7 @@
 
 /** A batch split at its per-call cap: the entries served now and the ones to resend. */
 export interface BatchSplit<T> {
-  /** Entries past the cap, verbatim and in input order; empty when nothing was deferred. */
+  /** Entries past the cap, in input order; empty when nothing was deferred. */
   deferred: T[];
   /** The first `cap` entries, in input order. */
   served: T[];

@@ -1,7 +1,9 @@
 /**
  * @fileoverview Normalizer for `domains` entries on devops_check_dns and devops_check_certs. Reads
  * each submitted string as exactly one host (plus the port written on it), or marks it invalid
- * with a reason that names the string and the accepted shapes.
+ * with a reason that names the entry and the accepted shapes. Either way it gives the form the
+ * tools echo the entry in, which never carries the entry's user name, password, query, or
+ * fragment.
  * @module utils/domain-input
  */
 
@@ -12,16 +14,25 @@ export type DomainTarget = 'dns' | 'tls';
 
 /** An entry read as one host. `port` is the port written on the entry (always null on dns). */
 export interface DomainHost {
+  /**
+   * The entry as it is echoed (a deferred entry): the host, with `:port` (`[v6]:port` for IPv6)
+   * when a port is set. Read again for the same target, it gives this host and port.
+   */
+  echo: string;
   host: string;
-  input: string;
   kind: 'host';
   port: number | null;
 }
 
 /** An entry with no single host reading. It is reported in its own row and never checked. */
 export interface InvalidDomain {
+  /**
+   * The entry as it is echoed (its row's `domain`, a deferred entry, the quote in `error`): the
+   * submitted string with its user name and password, query, and fragment each replaced by
+   * `***`. The error's reason is true of this echo, so it describes the string it quotes.
+   */
+  echo: string;
   error: string;
-  input: string;
   kind: 'invalid';
 }
 
@@ -52,6 +63,12 @@ function hasWhitespaceOrControl(text: string): boolean {
   return false;
 }
 
+/** Length of the `scheme://` prefix a trimmed entry starts with, or 0 when it has none. */
+function schemePrefixLength(text: string): number {
+  const schemeEnd = text.indexOf('://');
+  return schemeEnd > 0 && SCHEME.test(text.slice(0, schemeEnd)) ? schemeEnd + 3 : 0;
+}
+
 /**
  * The authority of `rest` (an entry with its scheme removed): everything before the path,
  * query, or fragment, ended where the URL parser ends it for http and https.
@@ -62,6 +79,52 @@ function authorityOf(rest: string): string {
     if (c === '/' || c === '\\' || c === '?' || c === '#') return rest.slice(0, i);
   }
   return rest;
+}
+
+const MASK = '***';
+
+/** `text` with its query and fragment each replaced by `***` when not empty. */
+function maskQueryAndFragment(text: string): string {
+  const end = text.search(/[?#]/);
+  if (end === -1) return text;
+  const hash = text.indexOf('#', end);
+  const parts = [text.slice(0, end)];
+  if (text.charAt(end) === '?') {
+    parts.push(end + 1 < (hash === -1 ? text.length : hash) ? `?${MASK}` : '?');
+  }
+  if (hash !== -1) parts.push(hash + 1 < text.length ? `#${MASK}` : '#');
+  return parts.join('');
+}
+
+/**
+ * `raw` with its user name and password, query, and fragment each replaced by `***` when not
+ * empty; surrounding whitespace, scheme, host, port, and path are kept. The user name and
+ * password run from the start of the authority (after any `scheme://` and leading `/` or `\`)
+ * through the last `@` anywhere in the entry, wherever the URL grammar would place that `@`.
+ * When a `?` or `#` comes before that `@`, what follows it is query or fragment and is masked
+ * whole.
+ */
+function maskEntry(raw: string): string {
+  const text = raw.trim();
+  const lead = raw.slice(0, raw.length - raw.trimStart().length);
+  const trail = raw.slice(lead.length + text.length);
+  const at = text.lastIndexOf('@');
+  if (at === -1) return `${lead}${maskQueryAndFragment(text)}${trail}`;
+
+  let authorityStart = schemePrefixLength(text);
+  while (text.charAt(authorityStart) === '/' || text.charAt(authorityStart) === '\\') {
+    authorityStart++;
+  }
+  const userinfo = text.slice(authorityStart, at);
+  const rest = text.slice(at + 1);
+  const shownRest = /[?#]/.test(userinfo) && rest !== '' ? MASK : maskQueryAndFragment(rest);
+  return `${lead}${text.slice(0, authorityStart)}${userinfo === '' ? '' : MASK}@${shownRest}${trail}`;
+}
+
+/** A host entry's echo: the host, with the port written on it (an IPv6 host bracketed). */
+function hostEcho(host: string, port: number | null): string {
+  if (port === null) return host;
+  return `${isIP(host) === 6 ? `[${host}]` : host}:${port}`;
 }
 
 function parse(url: string): URL | null {
@@ -84,6 +147,9 @@ function nameProblem(hostname: string): string | null {
     : 'is not a valid host name: each dot-separated label must be 1–63 letters, digits, hyphens, or underscores, and cannot start or end with a hyphen';
 }
 
+/** An entry's reading before it is echoed: a host, or the first reason it is not one. */
+type Reading = DomainHost | { kind: 'invalid'; reason: string };
+
 /**
  * Read one submitted `domains` entry as a single host.
  *
@@ -92,13 +158,34 @@ function nameProblem(hostname: string): string | null {
  * labels are kept. A written port (`host:port`, `[v6]:port`, a URL port — including the
  * scheme's default) is returned for TLS and ignored for DNS. An IP literal is a host for TLS
  * and invalid for DNS, which has no name to resolve. Userinfo, whitespace inside the entry, a
- * port outside 1–65535, and a malformed label make the entry invalid.
+ * port outside 1–65535, and a malformed label make the entry invalid. Makes no network call.
  */
 export function normalizeDomainInput(raw: string, target: DomainTarget): DomainEntry {
-  const invalid = (reason: string): InvalidDomain => ({
+  const entry = read(raw, target);
+  if (entry.kind === 'host') return entry;
+  const echo = maskEntry(raw);
+  /**
+   * The error quotes the masked entry, so its reason is read from that quote whenever the quote
+   * is itself invalid: a problem that sat only in a masked part is not claimed of the quote, and
+   * the quote resent reads as this same entry. A quote that reads as a host (whitespace only in
+   * the query) keeps the entry's own reason.
+   */
+  const quoted = echo === raw ? entry : read(echo, target);
+  const reason = quoted.kind === 'invalid' ? quoted.reason : entry.reason;
+  return {
     kind: 'invalid',
-    input: raw,
-    error: `${JSON.stringify(raw)} ${reason}. ${ACCEPTED_SHAPES[target]}`,
+    echo,
+    error: `${JSON.stringify(echo)} ${reason}. ${ACCEPTED_SHAPES[target]}`,
+  };
+}
+
+function read(raw: string, target: DomainTarget): Reading {
+  const invalid = (reason: string): Reading => ({ kind: 'invalid', reason });
+  const asHost = (name: string, port: number | null): DomainHost => ({
+    kind: 'host',
+    echo: hostEcho(name, port),
+    host: name,
+    port,
   });
   const ipOnDns = () =>
     invalid('is an IP address — DNS records are looked up by domain name, not by address');
@@ -107,10 +194,7 @@ export function normalizeDomainInput(raw: string, target: DomainTarget): DomainE
   if (text === '') return invalid('is blank');
   if (hasWhitespaceOrControl(text)) return invalid('contains whitespace or a control character');
 
-  const schemeEnd = text.indexOf('://');
-  const rest =
-    schemeEnd > 0 && SCHEME.test(text.slice(0, schemeEnd)) ? text.slice(schemeEnd + 3) : text;
-  const authority = authorityOf(rest);
+  const authority = authorityOf(text.slice(schemePrefixLength(text)));
   if (authority === '') return invalid('names no host');
   if (authority.length > MAX_AUTHORITY_LENGTH) {
     return invalid('has a host part longer than any valid host name');
@@ -126,7 +210,7 @@ export function normalizeDomainInput(raw: string, target: DomainTarget): DomainE
     if (target === 'dns') return ipOnDns();
     const canonical = parse(`https://[${authority}]/`);
     if (!canonical) return invalid('could not be read as a host name or IP address');
-    return { kind: 'host', input: raw, host: canonical.hostname.slice(1, -1), port: null };
+    return asHost(canonical.hostname.slice(1, -1), null);
   }
 
   /**
@@ -150,10 +234,10 @@ export function normalizeDomainInput(raw: string, target: DomainTarget): DomainE
   const bare = hostname.startsWith('[') ? hostname.slice(1, -1) : hostname;
   if (isIP(bare) !== 0) {
     if (target === 'dns') return ipOnDns();
-    return { kind: 'host', input: raw, host: bare, port };
+    return asHost(bare, port);
   }
 
   const problem = nameProblem(hostname);
   if (problem) return invalid(problem);
-  return { kind: 'host', input: raw, host: hostname, port: target === 'dns' ? null : port };
+  return asHost(hostname, target === 'dns' ? null : port);
 }

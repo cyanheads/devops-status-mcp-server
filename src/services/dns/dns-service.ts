@@ -283,13 +283,13 @@ export class DnsService {
     /**
      * A rejected entry was never queried, so there is nothing to observe about it: the
      * failure goes in `error` alone and `flags` stays empty. `domain` is the name that was
-     * checked, or the submitted string for an entry that never became one.
+     * checked, or the masked entry for one that never became a name.
      */
     return results.map((r, i) => {
       if (r.status === 'fulfilled') return r.value;
       const entry = entries[i] as DomainEntry;
       return {
-        domain: entry.kind === 'host' ? entry.host : entry.input,
+        domain: entry.kind === 'host' ? entry.host : entry.echo,
         records: {},
         records_source: null,
         resolver_results: [],

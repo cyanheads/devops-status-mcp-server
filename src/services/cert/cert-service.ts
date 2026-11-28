@@ -438,13 +438,13 @@ export class CertService {
     /**
      * A rejected entry was never connected to: the failure goes in `error` alone, a guard
      * rejection as its caller-facing text like on every other rejection path. `domain` is the
-     * host that was checked, or the submitted string for an entry that never became one.
+     * host that was checked, or the masked entry for one that never became a host.
      */
     return results.map((r, i) => {
       if (r.status === 'fulfilled') return r.value;
       const entry = entries[i] as DomainEntry;
       return {
-        domain: entry.kind === 'host' ? entry.host : entry.input,
+        domain: entry.kind === 'host' ? entry.host : entry.echo,
         port: portOf(entry),
         status: 'error' as const,
         flags: [],

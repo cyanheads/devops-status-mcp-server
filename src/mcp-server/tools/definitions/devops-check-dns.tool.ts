@@ -91,7 +91,7 @@ export const devopsCheckDns = tool('devops_check_dns', {
       .min(1)
       .max(DOMAINS_MAX)
       .describe(
-        'Domain names to query. The first 10 entries are queried; up to 100 are accepted, and entries past the 10th come back unqueried and verbatim in deferred_domains, to resend in another call. Each entry is read as one name: surrounding whitespace and letter case are ignored, a scheme, port, path, query, or fragment is dropped, and an internationalized name is converted to its ASCII form ("münchen.de" → "xn--mnchen-3ya.de"); a trailing dot and underscore labels are kept. An entry that is not a domain name — an IP address, a user name before "@", a bad port, or a malformed label — gets its own result with "error" set and is never queried; the other entries still run.',
+        'Domain names to query. The first 10 entries are queried; up to 100 are accepted, and entries past the 10th come back unqueried in deferred_domains, each as the name it reads as, to resend in another call. Each entry is read as one name: surrounding whitespace and letter case are ignored, a scheme, port, path, query, or fragment is dropped, and an internationalized name is converted to its ASCII form ("münchen.de" → "xn--mnchen-3ya.de"); a trailing dot and underscore labels are kept. An entry that is not a domain name — an IP address, a user name before "@", a bad port, or a malformed label — gets its own result with "error" set and is never queried; the other entries still run.',
       ),
     record_types: z
       .array(z.enum(RECORD_TYPES))
@@ -134,7 +134,7 @@ export const devopsCheckDns = tool('devops_check_dns', {
             domain: z
               .string()
               .describe(
-                'The domain name that was queried, as read from the submitted entry (lowercase, ASCII, no scheme, port, or path). For an entry that is not a domain name, the submitted string as given.',
+                'The domain name that was queried, as read from the submitted entry (lowercase, ASCII, no scheme, port, or path). For an entry that is not a domain name, the submitted string with any user name and password, query, and fragment each replaced by "***".',
               ),
             records: z
               .record(z.string(), z.array(z.string()))
@@ -235,9 +235,15 @@ export const devopsCheckDns = tool('devops_check_dns', {
       )
       .describe('Per-domain DNS resolution results.'),
     deferred_domains: z
-      .array(z.string().describe('A submitted domain entry, exactly as sent.'))
+      .array(
+        z
+          .string()
+          .describe(
+            'A domain entry not queried on this call: the name it reads as, or, for an entry that is not a domain name, the entry with its user name, password, query, and fragment masked.',
+          ),
+      )
       .describe(
-        'Domain entries past the first 10, not queried on this call, verbatim and in input order. Resend them in another call. Empty when every entry was queried.',
+        'Domain entries past the first 10, not queried on this call, in input order. Each comes back as the name it reads as (lowercase, ASCII, no scheme, port, or path), or, for an entry that is not a domain name, as the submitted string with any user name and password, query, and fragment each replaced by "***". Resend them in another call. Empty when every entry was queried.',
       ),
     deferred_resolvers: z
       .array(z.string().describe('A submitted resolver entry, exactly as sent.'))
@@ -270,10 +276,13 @@ export const devopsCheckDns = tool('devops_check_dns', {
    */
 
   async handler(input, ctx) {
-    // The raw entries are split before normalization, so an entry that is not a domain name
-    // takes its slot as an error row and a deferred entry comes back exactly as sent.
-    const domains = splitBatch(input.domains, DOMAINS_PER_CALL);
-    const entries = domains.served.map((domain) => normalizeDomainInput(domain, 'dns'));
+    // Every entry is split by its input position, so one that is not a domain name takes its
+    // slot as an error row; a deferred entry comes back as it reads (masked when invalid).
+    const domains = splitBatch(
+      input.domains.map((domain) => normalizeDomainInput(domain, 'dns')),
+      DOMAINS_PER_CALL,
+    );
+    const entries = domains.served;
     const resolvers = splitBatch(
       input.resolvers.length > 0 ? uniqueInOrder(input.resolvers, resolverKey) : DEFAULT_RESOLVERS,
       RESOLVERS_PER_CALL,
@@ -337,7 +346,7 @@ export const devopsCheckDns = tool('devops_check_dns', {
 
     return {
       results,
-      deferred_domains: domains.deferred,
+      deferred_domains: domains.deferred.map((entry) => entry.echo),
       deferred_resolvers: resolvers.deferred,
     };
   },

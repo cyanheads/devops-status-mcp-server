@@ -239,8 +239,8 @@ describe('devopsCheckCerts', () => {
     expect(result.isError).toBeFalsy();
     expect(_mockCheckDomains).toHaveBeenLastCalledWith(
       [
-        { kind: 'host', input: 'https://example.com', host: 'example.com', port: null },
-        { kind: 'host', input: 'example.com/path', host: 'example.com', port: null },
+        { kind: 'host', host: 'example.com', port: null, echo: 'example.com' },
+        { kind: 'host', host: 'example.com', port: null, echo: 'example.com' },
       ],
       443,
       5000,
@@ -268,11 +268,11 @@ describe('devopsCheckCerts', () => {
     ];
     expect(entries[0]).toEqual({
       kind: 'host',
-      input: 'example.com:8443',
       host: 'example.com',
       port: 8443,
+      echo: 'example.com:8443',
     });
-    expect(entries[1]).toMatchObject({ kind: 'invalid', input: 'user@example.com' });
+    expect(entries[1]).toMatchObject({ kind: 'invalid', echo: '***@example.com' });
     expect(port).toBe(443);
     // The caller's cancellation reaches the service.
     expect(signal).toBe(ctx.signal);
@@ -290,6 +290,28 @@ describe('devopsCheckCerts', () => {
     expect(devopsCheckCerts.input.shape.port.description).toContain(
       'A port written on an entry ("example.com:8443") wins for that entry.',
     );
+  });
+
+  it('describes the echo of an entry as the host it reads as, its port only when written, or masked (#107)', () => {
+    const output = devopsCheckCerts.output.shape;
+    const domains = devopsCheckCerts.input.shape.domains.description ?? '';
+    const domain = output.results.element.shape.domain.description ?? '';
+    const deferred = output.deferred_domains.description ?? '';
+    const deferredItem = output.deferred_domains.element.description ?? '';
+    expect(domains).toContain(
+      'come back uninspected in deferred_domains, each as the host it reads as, followed by the port when the entry wrote one',
+    );
+    expect(domain).toContain(
+      'the submitted string with any user name and password, query, and fragment each replaced by "***"',
+    );
+    expect(deferred).toContain('followed by the port when the entry wrote one');
+    expect(deferred).toContain('each replaced by "***"');
+    expect(deferredItem).toContain(
+      'the host it reads as, followed by the port when the entry wrote one',
+    );
+    for (const text of [domains, domain, deferred, deferredItem]) {
+      expect(text).not.toMatch(/verbatim|exactly as sent|as given|host and port it reads as/);
+    }
   });
 
   it('describes HSTS as judged only on ports that answer HTTP (#65)', () => {
@@ -372,12 +394,12 @@ describe('devopsCheckCerts', () => {
     expect(result.results).toHaveLength(2);
     expect(_mockCheckDomains).toHaveBeenCalledWith(
       [
-        { kind: 'host', input: 'example.com', host: 'example.com', port: null },
+        { kind: 'host', host: 'example.com', port: null, echo: 'example.com' },
         {
           kind: 'host',
-          input: 'unreachable.example.com',
           host: 'unreachable.example.com',
           port: null,
+          echo: 'unreachable.example.com',
         },
       ],
       443,
@@ -534,10 +556,10 @@ describe('devopsCheckCerts', () => {
       expect(lines).toContain('⟨strong⟩SANs:⟨/strong⟩ none');
     });
 
-    it("reads the caller's own entries back as sent: heading, error, and deferred list", async () => {
+    it("reads the caller's own entries back as echoed: heading, error, and deferred list", async () => {
       type Entry =
         | { kind: 'host'; host: string; port: number | null }
-        | { kind: 'invalid'; input: string; error: string };
+        | { kind: 'invalid'; echo: string; error: string };
       const { _mockCheckDomains } = (await import(
         '@/services/cert/cert-service.js'
       )) as unknown as { _mockCheckDomains: ReturnType<typeof vi.fn> };
@@ -545,14 +567,15 @@ describe('devopsCheckCerts', () => {
       _mockCheckDomains.mockImplementation(async (entries: Entry[]) =>
         entries.map((e) =>
           e.kind === 'invalid'
-            ? { ...ERROR_CERT, domain: e.input, error: e.error }
+            ? { ...ERROR_CERT, domain: e.echo, error: e.error }
             : e.host === '_x_.example.com'
               ? { ...ERROR_CERT, domain: e.host, error: 'getaddrinfo ENOTFOUND _x_.example.com' }
               : { ...VALID_CERT, domain: e.host },
         ),
       );
+      // Entries with no single host, so each comes back in its own shape.
       const rejected = '*a* [l](https://e.x) b';
-      const deferred = ['*deferred* `x`', ' both ', '[x](y) <b>'];
+      const deferred = ['*deferred* `x`', ' both sides ', '[x](y) <b>'];
       const result = await runToolContract(devopsCheckCerts, {
         domains: [
           rejected,
@@ -645,7 +668,9 @@ describe('devopsCheckCerts', () => {
   });
 
   describe('input bounds (#69)', () => {
-    type Entry = { kind: 'host'; host: string } | { kind: 'invalid'; input: string };
+    type Entry =
+      | { kind: 'host'; host: string; port: number | null }
+      | { kind: 'invalid'; echo: string };
     type Structured = { results: CertResult[]; deferred_domains: string[]; notice?: string };
 
     async function call(args: Record<string, unknown>) {
@@ -655,7 +680,7 @@ describe('devopsCheckCerts', () => {
       // One row per entry, named as the service names it, so the rows mirror what was inspected.
       _mockCheckDomains.mockReset();
       _mockCheckDomains.mockImplementation(async (entries: Entry[]) =>
-        entries.map((e) => ({ ...VALID_CERT, domain: e.kind === 'host' ? e.host : e.input })),
+        entries.map((e) => ({ ...VALID_CERT, domain: e.kind === 'host' ? e.host : e.echo })),
       );
       const result = await runToolContract(devopsCheckCerts, args as never);
       const text = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
@@ -677,24 +702,63 @@ describe('devopsCheckCerts', () => {
     const names = (count: number, from = 1) =>
       Array.from({ length: count }, (_, i) => `h${from + i}.example.com`);
 
-    it('inspects the first 10 hosts and returns the rest verbatim in deferred_domains', async () => {
-      const domains = [...names(10), 'https://H11.example.com/login', 'h12.example.com:8443'];
+    it('inspects the first 10 hosts and returns the rest as the hosts and ports they read as (#107)', async () => {
+      const domains = [
+        ...names(10),
+        'https://Example.com/a?token=abc',
+        'HTTP://GitHub.com:443/',
+        'http://example.com:80/',
+        '[2606:4700:4700::1111]:853',
+        'https://user:pw@example.com/#access_token=xyz',
+        'https://bad_-.com-/?token=abc',
+      ];
       const { result, structured, entries, text } = await call({ domains });
 
       expect(result.isError).toBeFalsy();
-      expect(entries.map((e) => (e.kind === 'host' ? e.host : e.input))).toEqual(names(10));
+      expect(entries.map((e) => (e.kind === 'host' ? e.host : e.echo))).toEqual(names(10));
       expect(structured.results.map((r) => r.domain)).toEqual(names(10));
       expect(structured.deferred_domains).toEqual([
-        'https://H11.example.com/login',
-        'h12.example.com:8443',
+        'example.com',
+        'github.com:443',
+        'example.com:80',
+        '[2606:4700:4700::1111]:853',
+        'https://***@example.com/#***',
+        'https://bad_-.com-/?***',
       ]);
       const notice =
-        'Only the first 10 of 12 domains were inspected (10 per call); resend the 2 in deferred_domains in another call.';
+        'Only the first 10 of 16 domains were inspected (10 per call); resend the 6 in deferred_domains in another call.';
       expect(structured.notice).toBe(notice);
       expect(text.split(notice)).toHaveLength(2);
       expect(text).toContain(
-        '**Deferred domains (not inspected):** `https://H11.example.com/login`, `h12.example.com:8443`',
+        '**Deferred domains (not inspected):** `example.com`, `github.com:443`, `example.com:80`, `[2606:4700:4700::1111]:853`, `https://***@example.com/#***`, `https://bad_-.com-/?***`',
       );
+      for (const surface of [JSON.stringify(structured), text]) {
+        expect(surface).not.toMatch(/token|user:|:pw|\/a\?/);
+      }
+    });
+
+    it('reads a resent deferred list as the same hosts and ports (#107)', async () => {
+      const first = await call({
+        domains: [
+          ...names(10),
+          'HTTP://GitHub.com:443/',
+          'http://example.com:80/',
+          'https://[2606:4700:4700::1111]:853/?k=v',
+          'https://Example.com/a?token=abc',
+        ],
+      });
+      const resent = await call({ domains: first.structured.deferred_domains });
+      expect(resent.entries).toEqual([
+        { kind: 'host', host: 'github.com', port: 443, echo: 'github.com:443' },
+        { kind: 'host', host: 'example.com', port: 80, echo: 'example.com:80' },
+        {
+          kind: 'host',
+          host: '2606:4700:4700::1111',
+          port: 853,
+          echo: '[2606:4700:4700::1111]:853',
+        },
+        { kind: 'host', host: 'example.com', port: null, echo: 'example.com' },
+      ]);
     });
 
     it('lets an entry with no single host within the first 10 take a slot as its own row', async () => {
@@ -703,7 +767,7 @@ describe('devopsCheckCerts', () => {
       });
 
       expect(entries).toHaveLength(10);
-      expect(entries[9]).toMatchObject({ kind: 'invalid', input: 'user@example.com' });
+      expect(entries[9]).toMatchObject({ kind: 'invalid', echo: '***@example.com' });
       expect(structured.deferred_domains).toEqual(['h10.example.com']);
     });
 

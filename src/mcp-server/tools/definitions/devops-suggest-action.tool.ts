@@ -11,6 +11,7 @@ import {
   getVendorRegistryService,
   pageServesStatuspageApi,
 } from '@/services/vendor-registry/vendor-registry-service.js';
+import { type DomainTarget, normalizeDomainInput } from '@/utils/domain-input.js';
 import { vendorInline, vendorQuote } from '@/utils/vendor-markdown.js';
 
 /**
@@ -324,7 +325,7 @@ export const devopsSuggestAction = tool('devops_suggest_action', {
       .string()
       .optional()
       .describe(
-        'Your own domain or service URL. When provided, nextToolSuggestions will be pre-filled with your domain for cert and DNS checks.',
+        'Your own domain or service URL. When provided, nextToolSuggestions will be pre-filled with your domain for cert and DNS checks, in the form each tool reads it: the host alone for DNS, the host and any port written on it for certs, never a user name, password, path, query, or fragment. A check that tool would reject is not suggested: an IP address gets the certificate check only, and an entry with a user name before "@" gets neither.',
       ),
     vendor_indicator: z
       .enum(VENDOR_INDICATORS)
@@ -451,6 +452,7 @@ export const devopsSuggestAction = tool('devops_suggest_action', {
           vendor: entry?.slug ?? target?.url,
           filter: 'active',
           limit: 5,
+          updates: 'all',
         },
       });
     } else {
@@ -475,33 +477,45 @@ export const devopsSuggestAction = tool('devops_suggest_action', {
       });
     }
 
-    // Suggest DNS and cert checks if a domain is provided or can be inferred —
-    // but never when active probes are disabled (those tools are not registered).
-    const domainToCheck =
-      input.your_domain?.replace(/^https?:\/\//i, '').replace(/\/.*$/, '') ?? null;
-    if (domainToCheck && !disableActiveProbes) {
+    /**
+     * your_domain as each probe tool reads it, pre-filled in that tool's echo form (no user
+     * name, password, query, fragment, or path). A check that tool would only answer with an
+     * invalid row — an IP address on DNS, a user name before "@" on either — is not suggested.
+     */
+    const domainFor = (target: DomainTarget) => {
+      if (input.your_domain === undefined) return null;
+      const read = normalizeDomainInput(input.your_domain, target);
+      return read.kind === 'host' ? read.echo : null;
+    };
+    const dnsDomain = domainFor('dns');
+    const certDomain = domainFor('tls');
+
+    // Never suggest the probe tools when active probes are disabled (they are not registered).
+    if (dnsDomain && !disableActiveProbes) {
       suggestions.push({
         toolName: 'devops_check_dns',
         reason:
           'Verify DNS propagation for your domain — an outage may cause stale records to linger.',
         args: {
-          domains: [domainToCheck],
+          domains: [dnsDomain],
           record_types: ['A', 'AAAA', 'MX'],
         },
       });
+    }
+    if (certDomain && !disableActiveProbes) {
       suggestions.push({
         toolName: 'devops_check_certs',
         reason:
           'Confirm your SSL/TLS certificate is valid and HSTS is configured before re-routing traffic.',
         args: {
-          domains: [domainToCheck],
+          domains: [certDomain],
           port: 443,
         },
       });
     }
 
-    // If CDN/edge outage, suggest checking the vendor's own domain as a cert check target
-    if (category === 'cdn-edge' && entry && domainToCheck) {
+    // A CDN/edge outage that may reach your domain recovers region by region: re-check the vendor.
+    if (category === 'cdn-edge' && entry && (dnsDomain || certDomain)) {
       suggestions.push({
         toolName: 'devops_status_check',
         reason:

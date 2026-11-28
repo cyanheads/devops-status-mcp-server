@@ -9,6 +9,7 @@ import {
   runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { devopsGetIncidents } from '@/mcp-server/tools/definitions/devops-get-incidents.tool.js';
 import { devopsListVendors } from '@/mcp-server/tools/definitions/devops-list-vendors.tool.js';
 import { devopsSuggestAction } from '@/mcp-server/tools/definitions/devops-suggest-action.tool.js';
 import { initVendorRegistryService } from '@/services/vendor-registry/vendor-registry-service.js';
@@ -287,6 +288,92 @@ describe('devopsSuggestAction', () => {
     });
   });
 
+  /**
+   * your_domain is pre-filled in the form each probe tool reads it, never carrying a user name,
+   * password, path, query, or fragment, and a check that tool would only answer with an invalid
+   * row is not suggested (#107, #72).
+   */
+  describe('your_domain pre-fill (#107)', () => {
+    type Suggestion = { toolName: string; args: Record<string, unknown> };
+
+    async function suggest(your_domain: string, vendor = 'github') {
+      const result = await runToolContract(devopsSuggestAction, { vendor, your_domain });
+      expect(result.isError).toBeFalsy();
+      const { nextToolSuggestions } = result.structuredContent as {
+        nextToolSuggestions: Suggestion[];
+      };
+      const text = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+      const probe = (toolName: string) =>
+        nextToolSuggestions.find((s) => s.toolName === toolName)?.args;
+      return {
+        nextToolSuggestions,
+        text,
+        dns: probe('devops_check_dns'),
+        certs: probe('devops_check_certs'),
+      };
+    }
+
+    it('suggests neither check for an entry with a user name before "@", on either surface', async () => {
+      const { nextToolSuggestions, text, dns, certs } = await suggest(
+        'https://user:secret@example.com/?token=abc',
+      );
+      expect(dns).toBeUndefined();
+      expect(certs).toBeUndefined();
+      expect(nextToolSuggestions.map((s) => s.toolName)).toEqual(['devops_get_incidents']);
+      expect(text).not.toContain('devops_check_dns');
+      expect(text).not.toContain('devops_check_certs');
+      for (const surface of [JSON.stringify(nextToolSuggestions), text]) {
+        expect(surface).not.toMatch(/user:|secret|token/);
+      }
+    });
+
+    it('pre-fills the host for DNS and the host and port for certs, on both surfaces', async () => {
+      const { nextToolSuggestions, text, dns, certs } = await suggest(
+        'https://Example.com:8443?token=abc',
+      );
+      expect(dns).toEqual({ domains: ['example.com'], record_types: ['A', 'AAAA', 'MX'] });
+      expect(certs).toEqual({ domains: ['example.com:8443'], port: 443 });
+      expect(text).toContain(
+        '**Args:** `{"domains":["example.com"],"record_types":["A","AAAA","MX"]}`',
+      );
+      expect(text).toContain('**Args:** `{"domains":["example.com:8443"],"port":443}`');
+      for (const surface of [JSON.stringify(nextToolSuggestions), text]) {
+        expect(surface).not.toMatch(/token|Example\.com/);
+      }
+    });
+
+    it('suggests only the certificate check for an IP address', async () => {
+      const { text, dns, certs } = await suggest('1.1.1.1');
+      expect(dns).toBeUndefined();
+      expect(certs).toEqual({ domains: ['1.1.1.1'], port: 443 });
+      expect(text).not.toContain('devops_check_dns');
+      expect(text).toContain('**Args:** `{"domains":["1.1.1.1"],"port":443}`');
+    });
+
+    it('re-checks a CDN vendor only when your_domain names a host', async () => {
+      const recheck = (suggestions: Suggestion[]) =>
+        suggestions.filter((s) => s.toolName === 'devops_status_check');
+      const named = await suggest('example.com', 'cloudflare');
+      expect(recheck(named.nextToolSuggestions)).toEqual([
+        expect.objectContaining({ args: { vendors: ['cloudflare'], mode: 'detailed' } }),
+      ]);
+      // An IP address is a host for the certificate check alone, which is enough.
+      const ip = await suggest('1.1.1.1', 'cloudflare');
+      expect(recheck(ip.nextToolSuggestions)).toEqual([
+        expect.objectContaining({ args: { vendors: ['cloudflare'], mode: 'detailed' } }),
+      ]);
+      const credential = await suggest('user@example.com', 'cloudflare');
+      expect(recheck(credential.nextToolSuggestions)).toEqual([]);
+    });
+
+    it('states the pre-fill form and the dropped checks in the your_domain description', () => {
+      const description = devopsSuggestAction.input.shape.your_domain.description ?? '';
+      expect(description).toContain('in the form each tool reads it');
+      expect(description).toContain('an IP address gets the certificate check only');
+      expect(description).toContain('an entry with a user name before "@" gets neither');
+    });
+  });
+
   describe('unresolved vendor routes to a registry search (#72)', () => {
     const unresolvedReason = (vendor: string) =>
       `"${vendor}" is not a registry slug or display name — search the registry for its slug, then call devops_get_incidents with it.`;
@@ -393,7 +480,7 @@ describe('devopsSuggestAction', () => {
       const result = await devopsSuggestAction.handler(input, ctx);
       expect(result.nextToolSuggestions[0]).toMatchObject({
         toolName: 'devops_get_incidents',
-        args: { vendor: 'aws', filter: 'active', limit: 5 },
+        args: { vendor: 'aws', filter: 'active', limit: 5, updates: 'all' },
       });
       expect(result.nextToolSuggestions.map((s) => s.toolName)).not.toContain(
         'devops_list_vendors',
@@ -408,7 +495,12 @@ describe('devopsSuggestAction', () => {
       const result = await devopsSuggestAction.handler(input, ctx);
       expect(result.nextToolSuggestions[0]).toMatchObject({
         toolName: 'devops_get_incidents',
-        args: { vendor: 'https://status.example-internal.com', filter: 'active', limit: 5 },
+        args: {
+          vendor: 'https://status.example-internal.com',
+          filter: 'active',
+          limit: 5,
+          updates: 'all',
+        },
       });
       expect(result.nextToolSuggestions.map((s) => s.toolName)).not.toContain(
         'devops_list_vendors',
@@ -431,12 +523,18 @@ describe('devopsSuggestAction', () => {
         .nextToolSuggestions;
       expect(first).toEqual({
         toolName: 'devops_get_incidents',
-        reason: expect.any(String),
-        args: { vendor: 'gitlab', filter: 'active', limit: 5 },
+        reason:
+          'Get full incident timeline with all investigator updates and affected component history.',
+        args: { vendor: 'gitlab', filter: 'active', limit: 5, updates: 'all' },
       });
       const text = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
       expect(text).toContain('**Category:** dev-platform');
-      expect(text).toContain('**Args:** `{"vendor":"gitlab","filter":"active","limit":5}`');
+      expect(text).toContain(
+        '**Args:** `{"vendor":"gitlab","filter":"active","limit":5,"updates":"all"}`',
+      );
+      // The pre-filled call asks devops_get_incidents for the whole timeline its reason names.
+      const parsed = devopsGetIncidents.input.parse((first as { args: unknown }).args);
+      expect(parsed.updates).toBe('all');
     });
 
     it('keeps the URL for a raw URL on a Statuspage-backed registry page (#103)', async () => {
@@ -446,7 +544,7 @@ describe('devopsSuggestAction', () => {
       expect(result.vendor_category).toBeNull();
       expect(result.nextToolSuggestions[0]).toMatchObject({
         toolName: 'devops_get_incidents',
-        args: { vendor: 'https://status.twilio.com', filter: 'active', limit: 5 },
+        args: { vendor: 'https://status.twilio.com', filter: 'active', limit: 5, updates: 'all' },
       });
     });
 
@@ -459,7 +557,12 @@ describe('devopsSuggestAction', () => {
       expect(result.vendor).toBe('https://status.example-internal.com/');
       expect(result.nextToolSuggestions[0]).toMatchObject({
         toolName: 'devops_get_incidents',
-        args: { vendor: 'https://status.example-internal.com', filter: 'active', limit: 5 },
+        args: {
+          vendor: 'https://status.example-internal.com',
+          filter: 'active',
+          limit: 5,
+          updates: 'all',
+        },
       });
       const logs = (ctx.log as MockContextLogger).calls;
       expect(logs.find((l) => l.msg === 'Action suggested')?.data).toEqual({

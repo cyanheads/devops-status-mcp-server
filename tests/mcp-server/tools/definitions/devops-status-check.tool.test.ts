@@ -4,7 +4,7 @@
  */
 
 import { readFileSync } from 'node:fs';
-import { serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import {
   createFetchMock,
   createMockContext,
@@ -3364,6 +3364,103 @@ describe('devopsStatusCheck: unchecked vendors', () => {
           recovery: { hint: expect.stringContaining('devops_list_vendors') },
         },
       },
+    });
+  });
+});
+
+/**
+ * The caller's cancellation (#105): a sweep aborted with every vendor request in flight
+ * aborts each request with the caller's reason and rejects at once with that reason — no
+ * `error` row, no completion log — without waiting for a response or a timeout. The fan-out
+ * is shared with devops_watch_stack, so its cases live here; the real adapters run down to
+ * the fetch fake, which holds every request until its own signal aborts.
+ */
+describe('devopsStatusCheck: caller cancellation (#105)', () => {
+  const http = createFetchMock();
+  /** Five adapter-backed vendors, one request each. */
+  const VENDORS = ['slack', 'aws', 'gcp', 'azure', 'datadog'];
+  const reason = new Error('caller cancelled');
+  /**
+   * Shaped like an upstream failure: every request rejects with this one error class whether
+   * it failed or was cancelled, so only the caller's signal tells the two apart.
+   */
+  const upstreamShaped = serviceUnavailable('The caller gave up on the sweep.', {
+    reason: 'statuspage_unavailable',
+  });
+  let caller: AbortController;
+  let abortedWith: unknown[];
+  /** The reason the fake aborts the caller with; a case may replace it before the sweep runs. */
+  let abortReason: unknown;
+
+  beforeEach(() => {
+    caller = new AbortController();
+    abortedWith = [];
+    abortReason = reason;
+    let requests = 0;
+    http.reset();
+    http.route({
+      match: () => true,
+      respond: (request) => {
+        // The last request to go out aborts the caller, from inside the fake.
+        if (++requests === VENDORS.length) caller.abort(abortReason);
+        return new Promise<Response>((_resolve, reject) => {
+          request.signal.addEventListener(
+            'abort',
+            () => {
+              abortedWith.push(request.signal.reason);
+              reject(request.signal.reason);
+            },
+            { once: true },
+          );
+        });
+      },
+    });
+    http.install();
+  });
+
+  afterEach(() => {
+    http.restore();
+  });
+
+  it.each([
+    ['a plain Error', reason],
+    ['an McpError shaped like an upstream failure', upstreamShaped],
+  ])(
+    'aborts every request in flight and rejects at once with the caller’s reason, %s',
+    async (_label, cancelledWith) => {
+      abortReason = cancelledWith;
+      const ctx = createMockContext({ errors: devopsStatusCheck.errors, signal: caller.signal });
+      const run = Promise.resolve(
+        devopsStatusCheck.handler(devopsStatusCheck.input.parse({ vendors: VENDORS }), ctx),
+      ).then(
+        () => 'resolved',
+        (err: unknown) => err,
+      );
+      // One macrotask turn: every microtask the abort queued has run, and no response or timer has.
+      const outcome = await Promise.race([
+        run,
+        new Promise((resolve) => setImmediate(() => resolve('still pending'))),
+      ]);
+
+      expect(outcome).toBe(cancelledWith);
+      expect(http.calls).toHaveLength(VENDORS.length);
+      expect(abortedWith).toHaveLength(VENDORS.length);
+      for (const aborted of abortedWith) expect(aborted).toBe(cancelledWith);
+      const logs = (ctx.log as MockContextLogger).calls;
+      expect(logs.find((l) => l.msg === 'Status check completed')).toBeUndefined();
+    },
+  );
+
+  it('answers RequestCancelled through the contract', async () => {
+    const result = await runToolContract(
+      devopsStatusCheck,
+      { vendors: VENDORS },
+      { context: { signal: caller.signal } },
+    );
+
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.RequestCancelled, message: 'caller cancelled' },
     });
   });
 });

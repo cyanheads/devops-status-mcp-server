@@ -976,6 +976,9 @@ function rejectionReason(err: unknown): string {
  * the whole batch. They differ only in what they persist and how they shape the
  * response, so the check itself lives here and cannot drift between them.
  *
+ * Every fetch takes `ctx.signal`. A cancellation aborts every request in flight and
+ * rejects the whole call with the caller's abort rather than surfacing as error rows.
+ *
  * `leadNotices` are the caller's own adjustments (deferred vendors, a clamped
  * component_limit). `notice` is last-wins across enrich calls, so they are composed
  * here, ahead of the component notices, into the one notice this function writes.
@@ -997,7 +1000,7 @@ export async function fetchVendorResults(
           componentsPublished: 0,
         };
       }
-      const { data, cached } = await fetchVendorSummary(p.target);
+      const { data, cached } = await fetchVendorSummary(p.target, { signal: ctx.signal });
       return buildVendorResult({
         vendorInput: p.input,
         url: p.target.url,
@@ -1008,6 +1011,7 @@ export async function fetchVendorResults(
       });
     }),
   );
+  ctx.signal.throwIfAborted();
 
   let componentsMatched = 0;
   let componentsShown = 0;

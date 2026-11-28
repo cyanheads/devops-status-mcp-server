@@ -51,6 +51,34 @@ function fixture(name: string): unknown {
 }
 
 /**
+ * Every page of a paged call from `first`, its page at offset 0: each next page is `call`
+ * at the last page's nextOffset, until a page carries none. Each nextOffset must pass the
+ * offset before it, and the walk reads at most the pages `first`'s totalCount allows at
+ * `args.limit`, plus one — or 20 when `first` gives no total — so paging that repeats a page
+ * or never ends fails here instead of looping.
+ */
+async function followNextOffset<P>(
+  first: P,
+  args: { limit: number } & Record<string, unknown>,
+  call: (args: Record<string, unknown>) => Promise<P>,
+  paging: (page: P) => { nextOffset?: number | undefined; totalCount?: number | undefined },
+): Promise<P[]> {
+  const pages = [first];
+  const { totalCount, nextOffset } = paging(first);
+  const maxPages = totalCount === undefined ? 20 : Math.ceil(totalCount / args.limit) + 1;
+  let offset = 0;
+  for (let next = nextOffset; next !== undefined; ) {
+    expect(next, `nextOffset after the page at offset ${offset}`).toBeGreaterThan(offset);
+    expect(pages.length, `pages read before offset ${next}`).toBeLessThan(maxPages);
+    offset = next;
+    const page = await call({ ...args, offset });
+    pages.push(page);
+    next = paging(page).nextOffset;
+  }
+  return pages;
+}
+
+/**
  * Only the AWS incident fetcher is replaced — it is the one AWS call that hits the
  * network. `fetchAwsScheduledMaintenances` stays real so the "AWS publishes no
  * maintenance feed" case is proved by the adapter itself, not by a stub.
@@ -198,10 +226,16 @@ async function useRealStatuspageService() {
     _mockFetchHistory: ReturnType<typeof vi.fn>;
     _mockFetchSummary: ReturnType<typeof vi.fn>;
   };
-  _mockFetchSummary.mockImplementation((url: string) => real.fetchSummary(url));
-  _mockFetchIncidents.mockImplementation((url: string) => real.fetchIncidents(url));
-  _mockFetchScheduledMaintenances.mockImplementation((url: string) =>
-    real.fetchScheduledMaintenances(url),
+  // Every argument is forwarded, so the caller's signal reaches the real fetch.
+  _mockFetchSummary.mockImplementation((...args: Parameters<typeof real.fetchSummary>) =>
+    real.fetchSummary(...args),
+  );
+  _mockFetchIncidents.mockImplementation((...args: Parameters<typeof real.fetchIncidents>) =>
+    real.fetchIncidents(...args),
+  );
+  _mockFetchScheduledMaintenances.mockImplementation(
+    (...args: Parameters<typeof real.fetchScheduledMaintenances>) =>
+      real.fetchScheduledMaintenances(...args),
   );
   _mockFetchHistory.mockImplementation((...args: Parameters<typeof real.fetchHistory>) =>
     real.fetchHistory(...args),
@@ -220,7 +254,11 @@ describe('devopsGetIncidents', () => {
     _mockFetchScheduledMaintenances.mockResolvedValue({ data: EMPTY_SCHEDULED, cached: false });
 
     const ctx = createMockContext({ errors: devopsGetIncidents.errors });
-    const input = devopsGetIncidents.input.parse({ vendor: 'github', filter: 'all' });
+    const input = devopsGetIncidents.input.parse({
+      vendor: 'github',
+      filter: 'all',
+      updates: 'all',
+    });
     const result = await devopsGetIncidents.handler(input, ctx);
 
     expect(result.vendor).toBe('github');
@@ -232,6 +270,7 @@ describe('devopsGetIncidents', () => {
     expect(result.incidents[0]!.created_at).toBe('2025-01-01T08:00:00Z');
     expect(result.incidents[0]!.duration_minutes).toBe(120);
     expect(result.incidents[0]!.updates).toHaveLength(2);
+    expect(result.incidents[0]!.update_count).toBe(2);
     expect(result.incidents[0]!.affected_components).toContain('API');
     expect(result.total_returned).toBe(1);
   });
@@ -466,7 +505,12 @@ describe('devopsGetIncidents', () => {
     });
 
     const ctx = createMockContext({ errors: devopsGetIncidents.errors });
-    const input = devopsGetIncidents.input.parse({ vendor: 'github', filter: 'all', limit: 50 });
+    const input = devopsGetIncidents.input.parse({
+      vendor: 'github',
+      filter: 'all',
+      limit: 50,
+      updates: 'all',
+    });
     const result = await devopsGetIncidents.handler(input, ctx);
 
     expect(result.incidents.map((i) => i.id)).toEqual([
@@ -742,6 +786,7 @@ describe('devopsGetIncidents', () => {
           shortlink: null,
           affected_components: [],
           updates: [],
+          update_count: 0,
           source: 'api' as const,
         },
       ],
@@ -852,6 +897,424 @@ describe('devopsGetIncidents', () => {
       expect(structured.upstreamCeiling).toBe(50);
       expect(structured.notice).toContain('offset: 20');
       expect(structured.notice).toContain('at most 50 incidents');
+    });
+  });
+
+  /**
+   * Statuspage's scheduled-maintenances.json serves the 50 most recent windows by start and
+   * ignores every paging parameter, so a list at 50 leaves out the windows that start before
+   * its earliest. twilio-scheduled-maintenances-20261127.json is that list as Twilio served it
+   * on 2026-11-27: 28 scheduled and 22 completed windows, the earliest starting
+   * 2026-11-23T21:00-08:00 (2026-11-24 UTC), none touching a SendGrid component (#106).
+   */
+  describe('maintenance feed ceiling (#106)', () => {
+    const TWILIO = 'https://status.twilio.com';
+    /** Just after the capture was served; the history-archive floor is 2024-11-28. */
+    const NOW = '2026-11-28T02:00:00Z';
+    type Window = StatuspageScheduledMaintenancesResponse['scheduled_maintenances'][number];
+    type Payload = {
+      incidents: Array<{ id: string; impact: string; source: string }>;
+      total_returned: number;
+      nextOffset?: number;
+      upstreamCeiling?: number;
+      maintenanceCeiling?: number;
+      notice?: string;
+    };
+
+    const capture = () =>
+      fixture(
+        'twilio-scheduled-maintenances-20261127.json',
+      ) as StatuspageScheduledMaintenancesResponse;
+    const windows = () => capture().scheduled_maintenances;
+
+    /** The sentence where filter "all" with since reaches the windows, the page named once. */
+    const SINCE =
+      'The vendor\'s scheduled-maintenance feed returns at most 50 windows per fetch, the most recent by start, and offers no pagination, so windows starting before the earliest one it returned, which starts on 2026-11-24, are not reachable at any offset; filter: "all" with since reads those completed windows from the status page\'s history archive, 24 months back at most, where the page publishes one, and https://status.twilio.com lists them where it publishes none.';
+    /** The same, after an incident-ceiling sentence that already names the status page. */
+    const SINCE_AFTER_INCIDENTS =
+      'The vendor\'s scheduled-maintenance feed returns at most 50 windows per fetch, the most recent by start, and offers no pagination, so windows starting before the earliest one it returned, which starts on 2026-11-24, are not reachable at any offset; filter: "all" with since reads those completed windows from the status page\'s history archive, 24 months back at most, where the page publishes one.';
+    /** The sentence where no archive read reaches the windows. */
+    const PAGE =
+      "The vendor's scheduled-maintenance feed returns at most 50 windows per fetch, the most recent by start, and offers no pagination, so windows starting before the earliest one it returned, which starts on 2026-11-24, are not reachable through this tool at any offset; see https://status.twilio.com for them.";
+    const PAGE_AFTER_INCIDENTS =
+      "The vendor's scheduled-maintenance feed returns at most 50 windows per fetch, the most recent by start, and offers no pagination, so windows starting before the earliest one it returned, which starts on 2026-11-24, are not reachable through this tool at any offset; the status page lists them.";
+    /** Twilio's incident-ceiling sentences, as the upstream history ceiling cases pin them. */
+    const INCIDENTS_SINCE =
+      "The vendor's status API returns at most 50 incidents per fetch and offers no pagination, so incidents older than the oldest one it returned are not reachable at any offset. Set since to reach them through the status page's history archive, 24 months back at most, where the page publishes one; where it publishes none, see https://status.twilio.com for the older history.";
+    const INCIDENTS_PAGE =
+      "The vendor's status API returns at most 50 incidents per fetch and offers no pagination, so incidents older than the oldest one it returned are not reachable through this tool at any offset. See https://status.twilio.com for the older history.";
+    const paging = (from: number, to: number, of: number) =>
+      `Showing incidents ${from}–${to} of ${of}. Call again with offset: ${to} for the next page, or narrow with filter, since, until, or match.`;
+
+    async function mocks() {
+      return (await import('@/services/statuspage/statuspage-service.js')) as unknown as {
+        _mockFetchIncidents: ReturnType<typeof vi.fn>;
+        _mockFetchScheduledMaintenances: ReturnType<typeof vi.fn>;
+        _mockFetchHistory: ReturnType<typeof vi.fn>;
+        _mockFetchSummary: ReturnType<typeof vi.fn>;
+      };
+    }
+
+    /** A history page `page` quarters back from the clock's quarter, holding no record. */
+    function emptyQuarter(_url: string, page: number) {
+      const now = new Date(Date.now());
+      const quarter = Math.floor(now.getUTCMonth() / 3) - (page - 1);
+      const start = new Date(Date.UTC(now.getUTCFullYear(), quarter * 3, 1));
+      return Promise.resolve({
+        data: { start_time: `${start.toISOString().slice(0, 10)}T00:00:00-08:00`, months: [] },
+        cached: false,
+      });
+    }
+
+    /**
+     * Twilio's page: its 50 recorded incidents (so its incident feed is at its ceiling too,
+     * unless `incidents` says otherwise), `list` as its maintenance feed, its component table,
+     * and a history archive of empty quarters.
+     */
+    async function serve(list: Window[], incidents = 50) {
+      const m = await mocks();
+      const feed = fixture('twilio-incidents.json') as StatuspageIncidentsResponse;
+      m._mockFetchIncidents.mockResolvedValue({
+        data: { ...feed, incidents: feed.incidents.slice(0, incidents) },
+        cached: false,
+      });
+      m._mockFetchScheduledMaintenances.mockResolvedValue({
+        data: { page: capture().page, scheduled_maintenances: list },
+        cached: false,
+      });
+      m._mockFetchSummary.mockResolvedValue({
+        data: JSON.parse(
+          readFileSync(
+            new URL(
+              '../../../services/status-adapters/fixtures/statuspage-twilio-summary.json',
+              import.meta.url,
+            ),
+            'utf-8',
+          ),
+        ),
+        cached: false,
+      });
+      m._mockFetchHistory.mockClear();
+      m._mockFetchHistory.mockImplementation(emptyQuarter);
+      return m;
+    }
+
+    /** One call through the production contract, both surfaces as received. */
+    async function call(args: Record<string, unknown>) {
+      const result = await runToolContract(devopsGetIncidents, args as never);
+      expect(result.isError).toBeFalsy();
+      const text = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+      return { payload: result.structuredContent as Payload, text };
+    }
+
+    /** The notice appears once in content[], and the field beside it. */
+    function bothSurfaces({ payload, text }: { payload: Payload; text: string }) {
+      expect(text.split(payload.notice!)).toHaveLength(2);
+      expect(text).toMatch(/maintenanceCeiling\W+50/i);
+    }
+
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date(NOW));
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it('twilio, scheduled, limit 50: discloses the ceiling and the way past it on both surfaces', async () => {
+      await serve(windows());
+      const page = await call({ vendor: 'twilio', filter: 'scheduled', limit: 50 });
+
+      expect(page.payload.total_returned).toBe(50);
+      expect(page.payload.incidents.every((i) => i.impact === 'maintenance')).toBe(true);
+      expect(page.payload).toMatchObject({ maintenanceCeiling: 50, notice: SINCE });
+      // The incident feed is not read under scheduled, so its ceiling stays unsaid.
+      expect(page.payload).not.toHaveProperty('upstreamCeiling');
+      expect(page.payload).not.toHaveProperty('nextOffset');
+      bothSurfaces(page);
+      expect(SINCE.split(TWILIO)).toHaveLength(2);
+    });
+
+    it('twilio, scheduled, limit 1: the same ceiling sentence after the paging sentence', async () => {
+      await serve(windows());
+      const page = await call({ vendor: 'twilio', filter: 'scheduled', limit: 1 });
+
+      expect(page.payload).toMatchObject({
+        total_returned: 1,
+        nextOffset: 1,
+        maintenanceCeiling: 50,
+        notice: `${paging(1, 1, 50)} ${SINCE}`,
+      });
+      bothSurfaces(page);
+    });
+
+    it('twilio, all: both ceilings, one sentence each, the status page named once', async () => {
+      await serve(windows());
+      const page = await call({ vendor: 'twilio', limit: 50 });
+
+      expect(page.payload).toMatchObject({
+        total_returned: 50,
+        nextOffset: 50,
+        upstreamCeiling: 50,
+        maintenanceCeiling: 50,
+        notice: `${paging(1, 50, 100)} ${INCIDENTS_SINCE} ${SINCE_AFTER_INCIDENTS}`,
+      });
+      expect(page.payload.notice!.split(TWILIO)).toHaveLength(2);
+      bothSurfaces(page);
+    });
+
+    it('discloses both ceilings the same way at any limit and under either mode', async () => {
+      await serve(windows());
+      const tails = new Set<string>();
+      for (const limit of [1, 10, 50]) {
+        for (const updates of ['latest', 'all'] as const) {
+          const { payload } = await call({ vendor: 'twilio', limit, updates });
+          expect(payload.upstreamCeiling).toBe(50);
+          expect(payload.maintenanceCeiling).toBe(50);
+          const opening = `${paging(1, limit, 100)} `;
+          expect(payload.notice!.startsWith(opening)).toBe(true);
+          tails.add(payload.notice!.slice(opening.length));
+        }
+      }
+      expect([...tails]).toEqual([`${INCIDENTS_SINCE} ${SINCE_AFTER_INCIDENTS}`]);
+    });
+
+    it('sets nothing for a list under the ceiling: 49 windows, and github with 34', async () => {
+      await serve(windows().slice(0, 49));
+      const short = await call({ vendor: 'twilio', filter: 'scheduled', limit: 50 });
+      expect(short.payload.total_returned).toBe(49);
+      expect(short.payload).not.toHaveProperty('maintenanceCeiling');
+      expect(short.payload).not.toHaveProperty('notice');
+
+      const m = await mocks();
+      const github = fixture(
+        'github-scheduled-maintenances-20261014.json',
+      ) as StatuspageScheduledMaintenancesResponse;
+      expect(github.scheduled_maintenances).toHaveLength(34);
+      m._mockFetchScheduledMaintenances.mockResolvedValue({ data: github, cached: false });
+      const whole = await call({ vendor: 'github', filter: 'scheduled', limit: 50 });
+      expect(whole.payload.total_returned).toBe(34);
+      expect(whole.payload).not.toHaveProperty('maintenanceCeiling');
+      expect(whole.payload).not.toHaveProperty('notice');
+      // The default page keeps its paging sentence alone.
+      const first = await call({ vendor: 'github', filter: 'scheduled' });
+      expect(first.payload).not.toHaveProperty('maintenanceCeiling');
+      expect(first.payload.notice).toBe(paging(1, 10, 34));
+    });
+
+    it("sendgrid, scheduled: counts Twilio's whole feed and points to the status page, no window in scope", async () => {
+      await serve(windows());
+      const page = await call({ vendor: 'sendgrid', filter: 'scheduled' });
+
+      expect(page.payload.incidents).toEqual([]);
+      expect(page.payload).toMatchObject({
+        maintenanceCeiling: 50,
+        notice: `No incidents matched filter "scheduled" for SendGrid. Try filter: "all" or "active" or "resolved". ${PAGE}`,
+      });
+      // sendgrid reads no archive, so since is no way past the ceiling for it.
+      expect(page.payload.notice).not.toContain('since');
+      bothSurfaces(page);
+    });
+
+    it('sendgrid, all: both ceilings point to the status page, named once', async () => {
+      await serve(windows());
+      const page = await call({ vendor: 'sendgrid' });
+
+      expect(page.payload).toMatchObject({
+        incidents: [],
+        upstreamCeiling: 50,
+        maintenanceCeiling: 50,
+        notice: `None of the incidents or maintenance windows SendGrid's status feed returned touch SendGrid's components, so the narrower filters have nothing to return either. ${INCIDENTS_PAGE} ${PAGE_AFTER_INCIDENTS}`,
+      });
+      expect(page.payload.notice!.split(TWILIO)).toHaveLength(2);
+      bothSurfaces(page);
+    });
+
+    /**
+     * Under the incident ceiling but at the maintenance one, an empty "all" for a scoped entry
+     * read only part of the shared page's windows, so it never claims the feed was spanned.
+     */
+    it('sendgrid, all, incidents under their ceiling: no "spans everything" claim at the maintenance ceiling', async () => {
+      await serve(windows(), 49);
+      const page = await call({ vendor: 'sendgrid' });
+
+      expect(page.payload.incidents).toEqual([]);
+      expect(page.payload).not.toHaveProperty('upstreamCeiling');
+      expect(page.payload).toMatchObject({
+        maintenanceCeiling: 50,
+        notice: `None of the incidents or maintenance windows SendGrid's status feed returned touch SendGrid's components, so the narrower filters have nothing to return either. ${PAGE}`,
+      });
+      expect(page.payload.notice).not.toContain('spans everything');
+      expect(page.payload.notice!.split(TWILIO)).toHaveLength(2);
+    });
+
+    describe('all with since', () => {
+      it('lifts it once the archive is read back to since and the earliest window has started', async () => {
+        const m = await serve(windows());
+        const page = await call({ vendor: 'twilio', since: '2026-11-01', limit: 50 });
+
+        expect(m._mockFetchHistory).toHaveBeenCalledTimes(1);
+        expect(page.payload).not.toHaveProperty('upstreamCeiling');
+        expect(page.payload).not.toHaveProperty('maintenanceCeiling');
+        expect(page.payload.notice ?? '').not.toContain('scheduled-maintenance feed');
+      });
+
+      it('keeps it when the earliest window starts after the call: the archive holds no upcoming window', async () => {
+        vi.setSystemTime(new Date('2026-11-20T00:00:00Z'));
+        const m = await serve(windows());
+        const page = await call({ vendor: 'twilio', since: '2026-11-01', limit: 50 });
+
+        expect(m._mockFetchHistory).toHaveBeenCalledTimes(1);
+        expect(page.payload).not.toHaveProperty('upstreamCeiling');
+        expect(page.payload.maintenanceCeiling).toBe(50);
+        expect(page.payload.notice).toContain(
+          "The vendor's scheduled-maintenance feed returns at most 50 windows per fetch, the most recent by start, and offers no pagination, so upcoming windows starting before the earliest one it returned, which starts on 2026-11-24, are not reachable at any offset: the history archive holds completed windows only, so see https://status.twilio.com for them.",
+        );
+        bothSurfaces(page);
+      });
+
+      /**
+       * A since past the 24-month floor reads the archive back to the floor only, which lifts
+       * the incident ceiling (#25) but not this one: the floor bounds the archive walk, never
+       * what the maintenance list reaches. A walk that stops short lifts nothing either.
+       */
+      it.each([
+        ['read back to its floor only', '2020-01-01', false],
+        ['stopped short of since', '2026-01-01', true],
+      ])('keeps it when the archive was %s', async (_label, since, fails) => {
+        const m = await serve(windows());
+        if (fails) {
+          m._mockFetchHistory.mockImplementation((url: string, page: number) =>
+            page === 1 ? emptyQuarter(url, page) : Promise.reject(new Error('socket hang up')),
+          );
+        }
+        const page = await call({ vendor: 'twilio', since, limit: 50 });
+
+        expect(page.payload.maintenanceCeiling).toBe(50);
+        expect(page.payload.notice).toContain(
+          "The vendor's scheduled-maintenance feed returns at most 50 windows per fetch, the most recent by start, and offers no pagination, so windows starting before the earliest one it returned, which starts on 2026-11-24, come back only from the history archive, which holds completed windows and was not read back to since;",
+        );
+        // The status page is named once across the composed notice.
+        expect(page.payload.notice!.split(TWILIO)).toHaveLength(2);
+        bothSurfaces(page);
+      });
+
+      /**
+       * The archive returns completed windows only from the oldest quarter it read on. When
+       * that quarter starts after the feed's earliest window, or no quarter was read at all,
+       * none of the windows before that window came back, and only the status page lists them.
+       */
+      it.each([
+        ['its oldest quarter read starts after the earliest window', false],
+        ['no quarter could be read', true],
+      ])('points to the status page when %s', async (_label, unreadable) => {
+        // On this clock the archive floor is 2027-04-01: the walk's oldest quarter read starts
+        // 2027-01-01, after the earliest window's start (2026-11-24).
+        vi.setSystemTime(new Date('2029-04-01T00:00:00Z'));
+        const m = await serve(windows());
+        if (unreadable) {
+          m._mockFetchHistory.mockImplementation(() => Promise.reject(new Error('socket hang up')));
+        }
+        const page = await call({ vendor: 'twilio', since: '2020-01-01', limit: 50 });
+
+        expect(m._mockFetchHistory).toHaveBeenCalled();
+        expect(page.payload.maintenanceCeiling).toBe(50);
+        expect(page.payload.notice).not.toContain('come back only from the history archive');
+        expect(page.payload.notice).toContain(unreadable ? PAGE_AFTER_INCIDENTS : PAGE);
+        expect(page.payload.notice!.split(TWILIO)).toHaveLength(2);
+        bothSurfaces(page);
+      });
+    });
+
+    it('keeps the status page where the list already reaches back past the archive floor', async () => {
+      // On this clock the floor is 2027-01-01, after the earliest window's start.
+      vi.setSystemTime(new Date('2029-01-01T00:00:00Z'));
+      await serve(windows());
+      const page = await call({ vendor: 'twilio', filter: 'scheduled', limit: 50 });
+
+      expect(page.payload).toMatchObject({ maintenanceCeiling: 50, notice: PAGE });
+    });
+
+    it('keeps the status page where the range ends before the archive floor', async () => {
+      await serve(windows());
+      const page = await call({ vendor: 'twilio', until: '2024-01-01' });
+
+      expect(page.payload.incidents).toEqual([]);
+      expect(page.payload.maintenanceCeiling).toBe(50);
+      expect(page.payload.notice!.endsWith(`${INCIDENTS_PAGE} ${PAGE_AFTER_INCIDENTS}`)).toBe(true);
+      expect(page.payload.notice!.split(TWILIO)).toHaveLength(2);
+    });
+
+    /**
+     * Sentences that point to the status page leave it to a ceiling sentence that names it,
+     * the maintenance one included, so the page is named once with only that ceiling bound.
+     */
+    it('names the status page once where the maintenance ceiling alone binds', async () => {
+      await serve(windows(), 49);
+      const range = await call({ vendor: 'twilio', until: '2024-01-01' });
+      expect(range.payload).not.toHaveProperty('upstreamCeiling');
+      expect(range.payload.maintenanceCeiling).toBe(50);
+      expect(range.payload.notice).toBe(
+        `No incidents matching filter "all" for Twilio started on or before 2024-01-01: all 99 matches started after it. The status page's history archive is read back 24 months at most, to 2024-11-28, so since cannot reach incidents that started on or before 2024-01-01. ${PAGE}`,
+      );
+
+      // sendgrid reads no archive: where its feed starts is said without the page a second time.
+      const scoped = await call({ vendor: 'sendgrid', since: '2026-01-01' });
+      expect(scoped.payload).not.toHaveProperty('upstreamCeiling');
+      expect(scoped.payload.maintenanceCeiling).toBe(50);
+      expect(scoped.payload.notice).toMatch(
+        /^None of the incidents or maintenance windows SendGrid's status feed returned touch SendGrid's components, .* This tool reads no history archive for SendGrid, so it cannot return incidents that started before then\.$/,
+      );
+      expect(scoped.payload.notice).toContain(PAGE);
+      expect(scoped.payload.notice!.split(TWILIO)).toHaveLength(2);
+    });
+
+    it('says upcoming windows are left out too when every window returned is still ahead', async () => {
+      vi.setSystemTime(new Date('2026-11-20T00:00:00Z'));
+      await serve(windows());
+      const page = await call({ vendor: 'twilio', filter: 'scheduled', limit: 50 });
+
+      expect(page.payload).toMatchObject({
+        maintenanceCeiling: 50,
+        notice:
+          'The vendor\'s scheduled-maintenance feed returns at most 50 windows per fetch, the most recent by start, and offers no pagination, so windows starting before the earliest one it returned, which starts on 2026-11-24, are not reachable at any offset, upcoming ones included; filter: "all" with since reads the completed ones from the status page\'s history archive, 24 months back at most, where the page publishes one, and https://status.twilio.com lists the rest.',
+      });
+    });
+
+    it('reads the earliest start past a blank or malformed one, and names no date when none parses', async () => {
+      const list = windows();
+      const earliest = list.at(-1)!;
+      expect(earliest.scheduled_for).toBe('2026-11-23T21:00:00.000-08:00');
+      // A blank start on the earliest window, a malformed one on the next: neither is a start.
+      list[0] = { ...list[0]!, scheduled_for: '' };
+      list[1] = { ...list[1]!, scheduled_for: 'soon', created_at: 'soon' };
+      await serve(list);
+      const mixed = await call({ vendor: 'twilio', filter: 'scheduled', limit: 50 });
+      expect(mixed.payload).toMatchObject({ maintenanceCeiling: 50, notice: SINCE });
+
+      const unreadable = list.map((w) => ({ ...w, scheduled_for: '', created_at: '' }));
+      await serve(unreadable);
+      const none = await call({ vendor: 'twilio', filter: 'scheduled', limit: 50 });
+      expect(none.payload).toMatchObject({
+        maintenanceCeiling: 50,
+        notice:
+          "The vendor's scheduled-maintenance feed returns at most 50 windows per fetch, the most recent by start, and offers no pagination, so windows starting before the earliest one it returned are not reachable through this tool at any offset; see https://status.twilio.com for them.",
+      });
+      expect(none.payload.notice).not.toMatch(/NaN|Invalid/);
+    });
+
+    it("keys on the feed's maintenance ceiling, never on the vendor or the count alone", async () => {
+      vi.mocked(vendorHistory).mockImplementationOnce((vendor) => ({
+        ...backendHistory(vendor.api_type),
+        maintenanceCeiling: null,
+      }));
+      await serve(windows());
+      const page = await call({ vendor: 'twilio', filter: 'scheduled', limit: 50 });
+
+      expect(page.payload.total_returned).toBe(50);
+      expect(page.payload).not.toHaveProperty('maintenanceCeiling');
+      expect(page.payload).not.toHaveProperty('notice');
     });
   });
 
@@ -1014,10 +1477,9 @@ describe('devopsGetIncidents', () => {
             duration_minutes: 157,
           }),
         ]);
-        expect(result.incidents[0]!.updates.map((u) => u.status)).toEqual([
-          'informational',
-          'resolved',
-        ]);
+        // Both log entries count; updates "latest" (the default) returns the resolution.
+        expect(result.incidents[0]!.update_count).toBe(2);
+        expect(result.incidents[0]!.updates.map((u) => u.status)).toEqual(['resolved']);
         expect(getEnrichment(ctx).notice).toBeUndefined();
         const text = (devopsGetIncidents.format!(result)[0] as { text: string }).text;
         expect(text).toContain('✅ [RESOLVED] Increased Error Rates');
@@ -1212,7 +1674,12 @@ describe('devopsGetIncidents', () => {
 
       const ctx = createMockContext({ errors: devopsGetIncidents.errors });
       const result = await devopsGetIncidents.handler(
-        devopsGetIncidents.input.parse({ vendor: 'twilio', filter: 'all', limit: 50 }),
+        devopsGetIncidents.input.parse({
+          vendor: 'twilio',
+          filter: 'all',
+          limit: 50,
+          updates: 'all',
+        }),
         ctx,
       );
 
@@ -1236,6 +1703,7 @@ describe('devopsGetIncidents', () => {
           'source',
           'started_at',
           'status',
+          'update_count',
           'updates',
         ].sort(),
       );
@@ -1269,6 +1737,7 @@ describe('devopsGetIncidents', () => {
             created_at: '2026-09-24T19:24:38.620-07:00',
           },
         ],
+        update_count: 2,
         source: 'api',
       });
       expect(result.incidents.every((i) => i.source === 'api')).toBe(true);
@@ -1353,6 +1822,7 @@ describe('devopsGetIncidents', () => {
           shortlink: 'https://stspg.io/001',
           affected_components: ['API'],
           updates: [{ status: 'resolved', body: 'All clear.', created_at: '2025-01-01T10:00:00Z' }],
+          update_count: 1,
           source: 'api' as const,
         },
       ],
@@ -1423,6 +1893,7 @@ describe('devopsGetIncidents', () => {
               { status: 'identified', body: multiLine, created_at: '2026-10-01T00:05:00Z' },
               { status: 'monitoring', body: '', created_at: '2026-10-01T00:10:00Z' },
             ],
+            update_count: 2,
             source: 'api' as const,
           },
         ],
@@ -1556,7 +2027,6 @@ describe('devopsGetIncidents', () => {
   describe('Google Cloud affected locations (#84)', () => {
     const http = createFetchMock();
     const FEED = 'https://status.cloud.google.com/incidents.json';
-    const BUDGET = 64_000;
 
     beforeEach(() => {
       http.reset();
@@ -1601,16 +2071,15 @@ describe('devopsGetIncidents', () => {
     type Located = {
       id: string;
       affected_locations?: unknown;
-      updates: unknown[];
-      updates_omitted?: number;
+      updates: { body: string }[];
+      update_count: number;
     };
 
     /** One call through the production contract, with each surface as the caller receives it. */
     async function call(args: Record<string, unknown>) {
       const result = await runToolContract(devopsGetIncidents, args as never);
       expect(result.isError).toBeFalsy();
-      const blocks = result.content.map((b) => (b.type === 'text' ? b.text : ''));
-      const text = blocks.join('\n');
+      const text = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
       return {
         structured: result.structuredContent as {
           incidents: Located[];
@@ -1619,8 +2088,6 @@ describe('devopsGetIncidents', () => {
         },
         text,
         lines: text.split('\n'),
-        structuredBytes: Buffer.byteLength(JSON.stringify(result.structuredContent)),
-        contentBytes: Buffer.byteLength(blocks.join('')),
       };
     }
 
@@ -1710,7 +2177,7 @@ describe('devopsGetIncidents', () => {
       expect(text.split(notice)).toHaveLength(2);
     });
 
-    it('keeps every location of an incident over the budget on its own, trimming only its updates', async () => {
+    it('keeps every location of a 120-update incident under either updates mode', async () => {
       const locations = manyLocations(61);
       const updates = Array.from({ length: 120 }, (_, n) => ({
         when: new Date(Date.UTC(2026, 9, 8, 14) + n * 60_000).toISOString(),
@@ -1721,24 +2188,31 @@ describe('devopsGetIncidents', () => {
         gcpRecord('outage', '2026-10-08', { previously_affected_locations: locations, updates }),
         gcpRecord('after', '2026-10-01'),
       ]);
-      const page = await call({ vendor: 'gcp' });
+      const located = locations.map(({ id, title }) => ({ id, name: title, current: false }));
+      const line = `**Locations (previous):** ${locations.map((l) => `${l.title} \`${l.id}\``).join(', ')}`;
 
-      expect(page.structuredBytes).toBeLessThanOrEqual(BUDGET);
-      expect(page.contentBytes).toBeLessThanOrEqual(BUDGET);
-      expect(page.structured.incidents.map((i) => i.id)).toEqual(['outage']);
-      const [inc] = page.structured.incidents;
-      expect(inc!.updates_omitted).toBeGreaterThan(0);
-      expect(inc!.updates.length + inc!.updates_omitted!).toBe(120);
-      expect(inc!.affected_locations).toEqual(
-        locations.map(({ id, title }) => ({ id, name: title, current: false })),
+      const latest = await call({ vendor: 'gcp' });
+      expect(latest.structured.incidents.map((i) => i.id)).toEqual(['outage', 'after']);
+      expect(latest.structured.nextOffset).toBeUndefined();
+      const [newest] = latest.structured.incidents;
+      expect(newest!.update_count).toBe(120);
+      expect(newest!.updates.map((u) => u.body.split(':')[0])).toEqual(['Update 119']);
+      expect(newest!.affected_locations).toEqual(located);
+      expect(latest.lines).toContain(line);
+      expect(latest.lines).toContain('**Updates (1 of 120):**');
+
+      const all = await call({ vendor: 'gcp', updates: 'all' });
+      const [whole] = all.structured.incidents;
+      expect(whole!.update_count).toBe(120);
+      expect(whole!.updates.map((u) => u.body.split(':')[0])).toEqual(
+        Array.from({ length: 120 }, (_, n) => `Update ${n}`),
       );
-      expect(page.lines).toContain(
-        `**Locations (previous):** ${locations.map((l) => `${l.title} \`${l.id}\``).join(', ')}`,
-      );
-      expect(page.structured.nextOffset).toBe(1);
+      expect(whole!.affected_locations).toEqual(located);
+      expect(all.lines).toContain(line);
+      expect(all.lines).toContain('**Updates (120):**');
     });
 
-    it('counts locations toward the budget, so every page fits with every location whole', async () => {
+    it('pages location-heavy records by limit alone, every location whole', async () => {
       const locations = manyLocations(61);
       const records = Array.from({ length: 30 }, (_, n) => {
         const day = new Date(Date.UTC(2026, 9, 1) - n * 86_400_000).toISOString().slice(0, 10);
@@ -1751,23 +2225,13 @@ describe('devopsGetIncidents', () => {
       });
       serve(records);
 
-      const args = { vendor: 'gcp', limit: 50 };
-      const pages = [await call(args)];
-      for (let next = pages[0]!.structured.nextOffset; next !== undefined; ) {
-        const page = await call({ ...args, offset: next });
-        pages.push(page);
-        next = page.structured.nextOffset;
-      }
+      const args = { vendor: 'gcp', limit: 12 };
+      const pages = await followNextOffset(await call(args), args, call, (p) => p.structured);
 
-      // Measured without its locations, a record weighs a third of what it does, and a
-      // page would be cut three times too late.
-      expect(pages.length).toBeGreaterThan(2);
+      expect(pages.map((p) => p.structured.incidents.length)).toEqual([12, 12, 6]);
       for (const page of pages) {
-        expect(page.structuredBytes).toBeLessThanOrEqual(BUDGET);
-        expect(page.contentBytes).toBeLessThanOrEqual(BUDGET);
         for (const inc of page.structured.incidents) {
           expect(inc.affected_locations).toHaveLength(61);
-          expect(inc.updates_omitted).toBeUndefined();
         }
       }
       expect(pages.flatMap((p) => p.structured.incidents.map((i) => i.id))).toEqual(
@@ -1801,6 +2265,7 @@ describe('devopsGetIncidents', () => {
         'shortlink',
         'affected_components',
         'updates',
+        'update_count',
         'source',
       ]);
       expect(text).not.toContain('**Locations');
@@ -1978,6 +2443,7 @@ describe('devopsGetIncidents', () => {
               created_at: '2026-07-23T16:29:09.000Z',
             },
           ],
+          update_count: 1,
           source: 'api',
         },
       ]);
@@ -2100,7 +2566,9 @@ describe('devopsGetIncidents', () => {
       const result = await devopsGetIncidents.handler(input, ctx);
 
       expect(result.incidents).toEqual([]);
-      expect(_mockFetchIncidents).toHaveBeenCalledWith('https://www.githubstatus.com');
+      expect(_mockFetchIncidents).toHaveBeenCalledWith('https://www.githubstatus.com', {
+        signal: ctx.signal,
+      });
       expect(getEnrichment(ctx).notice).toBe(
         'GitHub publishes no scheduled-maintenance feed, so filter: "scheduled" is always empty for it. Try filter: "all" or "active" or "resolved".',
       );
@@ -2564,12 +3032,9 @@ describe('devopsGetIncidents', () => {
 
     it('github, resolved, one year back: reaches records older than the oldest v2 record', async () => {
       routeGithub();
-      const { result, structured } = await call({
-        vendor: 'github',
-        filter: 'resolved',
-        since: '2025-09-25',
-        limit: 50,
-      });
+      const args = { vendor: 'github', filter: 'resolved', since: '2025-09-25', limit: 50 };
+      const first = await call(args);
+      const { structured } = first;
 
       // One quarter per page, stopping at the first quarter that holds the floor.
       expect(historyRequests()).toEqual([1, 2, 3, 4, 5].map((p) => historyPage(GITHUB, p)));
@@ -2577,19 +3042,9 @@ describe('devopsGetIncidents', () => {
       expect(requested()).toContain(`${GITHUB}/api/v2/scheduled-maintenances.json`);
 
       const oldestV2 = Date.parse('2026-07-24T11:00:00.000Z');
-      const all = [...result.incidents];
-      let next = structured.nextOffset as number | undefined;
-      while (next !== undefined) {
-        const page = await call({
-          vendor: 'github',
-          filter: 'resolved',
-          since: '2025-09-25',
-          limit: 50,
-          offset: next,
-        });
-        all.push(...page.result.incidents);
-        next = page.structured.nextOffset as number | undefined;
-      }
+      const all = (await followNextOffset(first, args, call, (p) => p.structured)).flatMap(
+        (p) => p.result.incidents,
+      );
       const history = all.filter((i) => i.source === 'history');
       expect(history.length).toBeGreaterThan(0);
       expect(history.some((i) => Date.parse(i.created_at) < oldestV2)).toBe(true);
@@ -2643,6 +3098,7 @@ describe('devopsGetIncidents', () => {
             created_at: '2026-07-23T09:39:00.000Z',
           },
         ],
+        update_count: 1,
         source: 'history',
       });
       expect(raw.message).toContain('<br /><br />');
@@ -3058,11 +3514,10 @@ describe('devopsGetIncidents', () => {
       });
 
       expect(historyRequests()).toEqual([]);
-      // All 50 v2 incidents are kept; the response size budget ends the page sooner (#58).
-      expect(structured.totalCount).toBe(50);
-      expect(result.total_returned).toBeGreaterThan(0);
-      expect(result.total_returned).toBeLessThan(50);
-      expect(structured.nextOffset).toBe(result.total_returned);
+      // All 50 v2 incidents are kept, on one page at limit 50.
+      expect(result.total_returned).toBe(50);
+      expect(structured.truncated).toBeUndefined();
+      expect(structured.nextOffset).toBeUndefined();
       expect(result.incidents.every((i) => i.source === 'api')).toBe(true);
       expect(structured.upstreamCeiling).toBe(50);
       expect(structured.notice).toContain('HTTP 500');
@@ -3249,11 +3704,10 @@ describe('devopsGetIncidents', () => {
       // 2025-09-25 is four quarters back: five pages reach it, plus a page of slack at
       // each end for a page zone on either side of UTC.
       expect(historyRequests()).toEqual([1, 2, 3, 4, 5, 6, 7].map((p) => historyPage(base, p)));
-      // All 50 v2 incidents are kept; the response size budget ends the page sooner (#58).
-      expect(structured.totalCount).toBe(50);
-      expect(result.total_returned).toBeGreaterThan(0);
-      expect(result.total_returned).toBeLessThan(50);
-      expect(structured.nextOffset).toBe(result.total_returned);
+      // All 50 v2 incidents are kept, on one page at limit 50.
+      expect(result.total_returned).toBe(50);
+      expect(structured.truncated).toBeUndefined();
+      expect(structured.nextOffset).toBeUndefined();
       expect(result.incidents.every((i) => i.source === 'api')).toBe(true);
       expect(structured.upstreamCeiling).toBe(50);
       expect(structured.notice).toContain('2035-04-01');
@@ -3299,15 +3753,9 @@ describe('devopsGetIncidents', () => {
           ),
       });
 
-      // These GCP incidents run to tens of kilobytes each, so the response size budget
-      // splits them across pages (#58); every page is walked by nextOffset.
-      const args = { vendor: 'gcp', filter: 'all', since: '2026-06-01' };
-      const pages = [await call(args)];
-      for (let next = pages[0]!.structured.nextOffset; next !== undefined; ) {
-        const page = await call({ ...args, offset: next });
-        pages.push(page);
-        next = page.structured.nextOffset;
-      }
+      // limit 2 splits the three matches across pages; every page is walked by nextOffset.
+      const args = { vendor: 'gcp', filter: 'all', since: '2026-06-01', limit: 2 };
+      const pages = await followNextOffset(await call(args), args, call, (p) => p.structured);
       const incidents = pages.flatMap((p) => p.result.incidents);
 
       expect(new Set(requested())).toEqual(
@@ -3377,11 +3825,10 @@ describe('devopsGetIncidents', () => {
       });
 
       expect(historyRequests()).toEqual([]);
-      // All 50 v2 incidents are kept; the response size budget ends the page sooner (#58).
-      expect(structured.totalCount).toBe(50);
-      expect(result.total_returned).toBeGreaterThan(0);
-      expect(result.total_returned).toBeLessThan(50);
-      expect(structured.nextOffset).toBe(result.total_returned);
+      // All 50 v2 incidents are kept, on one page at limit 50.
+      expect(result.total_returned).toBe(50);
+      expect(structured.truncated).toBeUndefined();
+      expect(structured.nextOffset).toBeUndefined();
       expect(structured.upstreamCeiling).toBe(50);
       expect(structured.notice).toContain('time zone');
       expect(structured.notice).toContain('2026-01-01');
@@ -3453,17 +3900,6 @@ describe('devopsGetIncidents', () => {
         }
       }
 
-      /** Every page of a call, walked by nextOffset. */
-      async function walkPages(args: Record<string, unknown>) {
-        const pages = [await call(args)];
-        for (let next = pages[0]!.structured.nextOffset; next !== undefined; ) {
-          const page = await call({ ...args, offset: next });
-          pages.push(page);
-          next = page.structured.nextOffset;
-        }
-        return pages;
-      }
-
       it('an until older than the floor keeps the maintenances that started on or before it', async () => {
         routeGithubBeyondFloor();
         const result = await runToolContract(devopsGetIncidents, {
@@ -3528,7 +3964,7 @@ describe('devopsGetIncidents', () => {
       it('a since older than the floor filters by that since and reads the archive to the floor', async () => {
         routeGithubBeyondFloor();
         const args = { vendor: 'github', filter: 'all' as const, since: '2022-01-01', limit: 50 };
-        const pages = await walkPages(args);
+        const pages = await followNextOffset(await call(args), args, call, (p) => p.structured);
         const all = pages.flatMap((p) => p.result.incidents);
         const ids = all.map((i) => i.id);
 
@@ -3932,7 +4368,8 @@ describe('devopsGetIncidents', () => {
           match: ' ',
           until: '',
         });
-        expect(result.total_returned).toBe(20);
+        // The default limit, 10, with nothing narrowed out.
+        expect(result.total_returned).toBe(10);
         expect(historyRequests()).toEqual([]);
 
         const parsed = devopsGetIncidents.input.safeParse({ vendor: 'github', match: '--/--' });
@@ -4232,26 +4669,26 @@ describe('devopsGetIncidents', () => {
 
         it('names the oldest start on every page of a populated result', async () => {
           routeGcpFixture();
-          const args = { vendor: 'gcp', since: '2026-01-01', limit: 50 };
+          const args = { vendor: 'gcp', since: '2026-01-01', limit: 3 };
 
           // The fixture's oldest record, 41E5S3mkTGDfkZuJZH5k, began 2026-02-27T12:37Z.
           const sentence = reach('2026-01-01', 'Google Cloud', '2026-02-27', GCP_URL);
+          type Page = { incidents: { id: string }[]; nextOffset?: number; notice: string };
+          const pages = await followNextOffset(
+            await runToolContract(devopsGetIncidents, { ...args, offset: 0 }),
+            args,
+            (a) => runToolContract(devopsGetIncidents, a as never),
+            (result) => result.structuredContent as Page,
+          );
           const seen: string[] = [];
-          let pages = 0;
-          for (let offset: number | undefined = 0; offset !== undefined; pages++) {
-            const result = await runToolContract(devopsGetIncidents, { ...args, offset });
-            const structured = result.structuredContent as {
-              incidents: { id: string }[];
-              nextOffset?: number;
-              notice: string;
-            };
+          for (const result of pages) {
+            const structured = result.structuredContent as Page;
             seen.push(...structured.incidents.map((i) => i.id));
             expect(structured.notice.endsWith(sentence)).toBe(true);
             expect(quotedText(result.content).at(-1)).toBe(structured.notice);
-            offset = structured.nextOffset;
           }
-          // The response size budget splits these records across pages; each page says it.
-          expect(pages).toBeGreaterThan(1);
+          // limit 3 splits these records across pages; each page says it.
+          expect(pages.length).toBeGreaterThan(1);
           expect(seen).toHaveLength(4);
           expect(seen.at(-1)).toBe('41E5S3mkTGDfkZuJZH5k');
 
@@ -4266,12 +4703,13 @@ describe('devopsGetIncidents', () => {
           routeGcpFixture();
           const args = { vendor: 'gcp', since: '2026-02-27', limit: 50 };
 
-          const notices: Array<string | undefined> = [];
-          for (let offset: number | undefined = 0; offset !== undefined; ) {
-            const { structured } = await call({ ...args, offset });
-            notices.push(structured.notice);
-            offset = structured.nextOffset;
-          }
+          const pages = await followNextOffset(
+            await call({ ...args, offset: 0 }),
+            args,
+            call,
+            (p) => p.structured,
+          );
+          const notices = pages.map((p) => p.structured.notice);
           expect(notices.at(-1)).toBeUndefined();
           for (const notice of notices) expect(notice ?? '').not.toContain('is earlier than');
         });
@@ -4731,13 +5169,12 @@ describe('devopsGetIncidents', () => {
   });
 
   /**
-   * Each surface is held to 64,000 bytes, measured as the caller receives it: the
-   * serialized structuredContent and the content[] text format() renders, vendor text
-   * escaped (#58). The heavy pages are the circleci, gcp, and aws captures from
-   * 2026-10-14, re-expressed as the Statuspage feed shape every adapter normalizes to.
+   * limit is the only page boundary, and updates selects how much of each incident's
+   * timeline a page carries (#83, which retires the byte budget of #58). The heavy pages
+   * are the circleci, gcp, and aws captures from 2026-10-14, re-expressed as the
+   * Statuspage feed shape every adapter normalizes to.
    */
-  describe('response size budget (#58)', () => {
-    const BUDGET = 64_000;
+  describe('update selector and paging (#83)', () => {
     type Feed = StatuspageIncidentsResponse & {
       scheduled_maintenances?: StatuspageIncidentsResponse['incidents'];
     };
@@ -4745,9 +5182,10 @@ describe('devopsGetIncidents', () => {
     type Payload = {
       incidents: Array<{
         id: string;
-        updates: { body: string; created_at: string }[];
+        updates: { status: string; body: string; created_at: string }[];
+        update_count: number;
         affected_components: string[];
-        updates_omitted?: number;
+        source: string;
       }>;
       total_returned: number;
       truncated?: boolean;
@@ -4755,6 +5193,7 @@ describe('devopsGetIncidents', () => {
       cap?: number;
       totalCount?: number;
       nextOffset?: number;
+      upstreamCeiling?: number;
       notice?: string;
     };
 
@@ -4797,14 +5236,8 @@ describe('devopsGetIncidents', () => {
     }
 
     /** Every page from `offset` 0 on, walked by nextOffset. */
-    async function walk(args: Record<string, unknown>) {
-      const pages = [await call(args)];
-      for (let next = pages[0]!.payload.nextOffset; next !== undefined; ) {
-        const page = await call({ ...args, offset: next });
-        pages.push(page);
-        next = page.payload.nextOffset;
-      }
-      return pages;
+    async function walk(args: { limit: number } & Record<string, unknown>) {
+      return followNextOffset(await call(args), args, call, (p) => p.payload);
     }
 
     /** The order the tool lists a feed in at filter "all": newest first across both lists. */
@@ -4813,264 +5246,468 @@ describe('devopsGetIncidents', () => {
         .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))
         .map((i) => i.id);
 
+    /** Each record's update times, oldest first, by id. */
+    const timelines = (feed: Feed) =>
+      new Map(
+        [...feed.incidents, ...(feed.scheduled_maintenances ?? [])].map((i) => [
+          i.id,
+          i.incident_updates.map((u) => u.created_at).sort((a, b) => Date.parse(a) - Date.parse(b)),
+        ]),
+      );
+
+    /**
+     * The circleci capture twice over, the copy two years older under its own ids: 100
+     * matches, as the live feed lists (50 incidents and 50 maintenance windows).
+     */
+    function doubled(feed: Feed): Feed {
+      const older = (i: Incident): Incident => ({
+        ...i,
+        id: `${i.id}-older`,
+        created_at: new Date(Date.parse(i.created_at) - 730 * 86_400_000).toISOString(),
+      });
+      const maintenances = feed.scheduled_maintenances ?? [];
+      return {
+        ...feed,
+        incidents: [...feed.incidents, ...feed.incidents.map(older)],
+        scheduled_maintenances: [...maintenances, ...maintenances.map(older)],
+      };
+    }
+
+    /** The paging sentence, byte for byte as the notice opens with it. */
+    const paging = (from: number, to: number, of: number) =>
+      `Showing incidents ${from}–${to} of ${of}. Call again with offset: ${to} for the next page, or narrow with filter, since, until, or match.`;
+
+    it('returns the recorded gcp page whole at limit 50, each incident with its newest update', async () => {
+      const feed = heavy('gcp');
+      await serve(feed);
+      const { payload } = await call({ vendor: 'circleci', limit: 50 });
+
+      expect(payload.incidents.map((i) => i.id)).toEqual(listed(feed));
+      expect(payload.total_returned).toBe(7);
+      for (const field of ['truncated', 'shown', 'cap', 'totalCount', 'nextOffset', 'notice']) {
+        expect(payload).not.toHaveProperty(field);
+      }
+      const times = timelines(feed);
+      for (const inc of payload.incidents) {
+        const timeline = times.get(inc.id)!;
+        expect(timeline.length).toBeGreaterThan(1);
+        expect(inc.update_count).toBe(timeline.length);
+        expect(inc.updates.map((u) => u.created_at)).toEqual([timeline.at(-1)]);
+      }
+    });
+
+    it('serves 50 whole incidents of a 100-match feed at limit 50, the paging fields counting them', async () => {
+      const feed = doubled(heavy('circleci'));
+      await serve(feed);
+      const page = await call({ vendor: 'circleci', limit: 50 });
+      const { payload } = page;
+
+      expect(payload.incidents.map((i) => i.id)).toEqual(listed(feed).slice(0, 50));
+      expect(payload).toMatchObject({
+        total_returned: 50,
+        truncated: true,
+        shown: 50,
+        cap: 50,
+        totalCount: 100,
+        nextOffset: 50,
+        upstreamCeiling: 50,
+      });
+      const opening = `${paging(1, 50, 100)} The vendor's status API`;
+      expect(payload.notice!.startsWith(opening)).toBe(true);
+      // No byte bound ends the page early: it holds all 50, past the 64,000 bytes #58 stopped at.
+      expect(page.structuredBytes).toBeGreaterThan(64_000);
+      expect(page.contentBytes).toBeGreaterThan(64_000);
+    });
+
+    it.each([
+      [50, [50, 50]],
+      [30, [30, 30, 30, 10]],
+    ])('walks a 100-match feed at limit %i, each match once', async (limit, sizes) => {
+      const feed = doubled(heavy('circleci'));
+      await serve(feed);
+      const pages = await walk({ vendor: 'circleci', limit });
+
+      expect(pages.map((p) => p.payload.total_returned)).toEqual(sizes);
+      expect(pages.map((p) => p.payload.nextOffset)).toEqual([
+        ...sizes.slice(0, -1).map((_, n) => (n + 1) * limit),
+        undefined,
+      ]);
+      expect(pages.flatMap((p) => p.payload.incidents.map((i) => i.id))).toEqual(listed(feed));
+    });
+
     it.each(['circleci', 'gcp'])(
-      'holds a recorded %s page at limit 50 to the budget on both surfaces',
+      'returns every update of the recorded %s page oldest first under updates "all"',
       async (capture) => {
         const feed = heavy(capture);
         await serve(feed);
-        const page = await call({ vendor: 'circleci', limit: 50 });
+        const page = await call({ vendor: 'circleci', limit: 50, updates: 'all' });
 
-        expect(page.structuredBytes).toBeLessThanOrEqual(BUDGET);
-        expect(page.contentBytes).toBeLessThanOrEqual(BUDGET);
-        const { payload } = page;
-        expect(payload.truncated).toBe(true);
-        expect(payload.shown).toBe(payload.total_returned);
-        expect(payload.shown).toBeGreaterThan(0);
-        expect(payload.shown).toBeLessThan(50);
-        expect(payload.incidents.map((i) => i.id)).toEqual(listed(feed).slice(0, payload.shown));
-        expect(payload.cap).toBe(50);
-        expect(payload.nextOffset).toBe(payload.shown);
-        expect(payload.notice).toContain(
-          `Showing incidents 1–${payload.shown} of ${listed(feed).length}; this page stopped at the 64,000-byte response size budget short of limit 50.`,
-        );
-        expect(payload.notice).toContain(`offset: ${payload.shown}`);
-        // Whole incidents only: nothing on a page is trimmed while another follows it.
-        expect(payload.incidents.every((i) => i.updates_omitted === undefined)).toBe(true);
+        expect(page.payload.incidents.map((i) => i.id)).toEqual(listed(feed));
+        expect(page.payload).not.toHaveProperty('truncated');
+        const times = timelines(feed);
+        for (const inc of page.payload.incidents) {
+          expect(inc.update_count).toBe(inc.updates.length);
+          expect(inc.updates.map((u) => u.created_at)).toEqual(times.get(inc.id));
+        }
+        // Whole at limit 50: well past the 64,000 bytes #58 cut these captures to.
+        expect(page.structuredBytes).toBeGreaterThan(128_000);
       },
     );
 
-    it('holds the recorded aws page at limit 50 to the budget', async () => {
+    it('keeps the recorded aws components, named on each oldest update, under updates "latest"', async () => {
       const { fetchAwsIncidents } = await import('@/services/status-adapters/aws-adapter.js');
       const feed = heavy('aws');
       vi.mocked(fetchAwsIncidents).mockResolvedValue({ data: feed, cached: false });
       try {
-        const page = await call({ vendor: 'aws', limit: 50 });
+        const { payload } = await call({ vendor: 'aws', limit: 50 });
 
-        expect(page.structuredBytes).toBeLessThanOrEqual(BUDGET);
-        expect(page.contentBytes).toBeLessThanOrEqual(BUDGET);
-        // 140-odd affected services per event count toward the budget but are never cut.
+        // Each event lists its 140-odd services on its first update only.
         const byId = new Map(feed.incidents.map((i) => [i.id, i]));
-        for (const inc of page.payload.incidents) {
+        expect(
+          payload.incidents.map((i) => [i.update_count, i.affected_components.length]),
+        ).toEqual([
+          [14, 149],
+          [24, 140],
+        ]);
+        for (const inc of payload.incidents) {
           const source = byId.get(inc.id)!;
-          const components = source.incident_updates[0]!.affected_components!.map((c) => c.name);
-          expect(inc.affected_components).toEqual(components);
+          const first = source.incident_updates[0]!;
+          expect(inc.affected_components).toEqual(first.affected_components!.map((c) => c.name));
+          expect(inc.updates.map((u) => u.created_at)).toEqual([
+            source.incident_updates.at(-1)!.created_at,
+          ]);
         }
-        expect(page.payload.nextOffset).toBe(page.payload.shown);
       } finally {
         vi.mocked(fetchAwsIncidents).mockReset();
       }
     });
 
-    it.each(['circleci', 'gcp'])(
-      'pages a recorded %s feed by nextOffset with no repeat and no skip',
-      async (capture) => {
-        const feed = heavy(capture);
-        await serve(feed);
-        const pages = await walk({ vendor: 'circleci', limit: 50, offset: 0 });
-
-        expect(pages.length).toBeGreaterThan(1);
-        for (const page of pages) {
-          expect(page.structuredBytes).toBeLessThanOrEqual(BUDGET);
-          expect(page.contentBytes).toBeLessThanOrEqual(BUDGET);
-        }
-        expect(pages.flatMap((p) => p.payload.incidents.map((i) => i.id))).toEqual(listed(feed));
-      },
-    );
-
-    it('a cut page starting past 0 continues at offset + shown', async () => {
+    it('renders in content[] the incidents and updates structuredContent carries, under either mode', async () => {
       const feed = heavy('circleci');
       await serve(feed);
-      const { payload } = await call({ vendor: 'circleci', limit: 50, offset: 5 });
+      const times = timelines(feed);
+      // The capture holds single-update incidents too, which head their list "(1)" in both modes.
+      expect([...times.values()].filter((t) => t.length === 1)).toHaveLength(4);
 
-      expect(payload.shown).toBeGreaterThan(0);
-      expect(payload.shown).toBeLessThan(50);
-      expect(payload.incidents.map((i) => i.id)).toEqual(listed(feed).slice(5, 5 + payload.shown!));
-      expect(payload.nextOffset).toBe(5 + payload.shown!);
-      expect(payload.notice).toContain(`Showing incidents 6–${5 + payload.shown!} of 50;`);
+      for (const updates of ['latest', 'all'] as const) {
+        const { payload, text } = await call({ vendor: 'circleci', limit: 50, updates });
+        const lines = text.split('\n');
+        const ids = listed(feed);
+
+        expect(payload.incidents.map((i) => i.id)).toEqual(ids);
+        const headings = ids.map((id) => {
+          const count = times.get(id)!.length;
+          return updates === 'latest' && count > 1
+            ? `**Updates (1 of ${count}):**`
+            : `**Updates (${count}):**`;
+        });
+        expect(lines.filter((l) => l.startsWith('**Updates ('))).toEqual(headings);
+        // Every update line, in order, is an update structuredContent carries.
+        const rendered = lines
+          .filter((l) => l.startsWith('- ['))
+          .map((l) => l.slice(3, l.indexOf(']')));
+        const expected = ids.flatMap((id) => {
+          const timeline = times.get(id)!;
+          return updates === 'latest' ? timeline.slice(-1) : timeline;
+        });
+        expect(rendered).toEqual(expected);
+        expect(rendered).toEqual(
+          payload.incidents.flatMap((i) => i.updates.map((u) => u.created_at)),
+        );
+      }
     });
 
-    /** Bodies of `<` render four times larger in content[] (`&lt;`), `"` twice in JSON. */
-    it.each([
-      ['<', 'content[]'],
-      ['"', 'structuredContent'],
-    ])('measures escaped vendor text: bodies of %s weigh most in %s', async (char) => {
+    it('reads match, totals, components, and source the same under latest and all', async () => {
       const base = RESOLVED_INCIDENT.incidents[0]!;
-      const incidents = Array.from({ length: 50 }, (_, n) => ({
+      const [investigating, resolved] = base.incident_updates as [
+        Incident['incident_updates'][number],
+        Incident['incident_updates'][number],
+      ];
+      const at = (hour: number) => new Date(Date.UTC(2026, 8, 30, hour)).toISOString();
+      // Its one component is named on its oldest update, which updates "latest" does not return.
+      const delayed: Incident = {
         ...base,
-        id: `inc-${n}`,
-        created_at: new Date(Date.UTC(2026, 8, 30) - n * 3_600_000).toISOString(),
-        incident_updates: [{ ...base.incident_updates[0]!, body: char.repeat(2_500) }],
-      }));
-      await serve({ ...RESOLVED_INCIDENT, incidents, scheduled_maintenances: [] });
-
-      const pages = await walk({ vendor: 'circleci', limit: 50 });
-      for (const page of pages) {
-        expect(page.structuredBytes).toBeLessThanOrEqual(BUDGET);
-        expect(page.contentBytes).toBeLessThanOrEqual(BUDGET);
-      }
-      expect(pages.flatMap((p) => p.payload.incidents.map((i) => i.id))).toEqual(
-        incidents.map((i) => i.id),
-      );
-    });
-
-    /** Pages that fill to within a few hundred bytes of the edge still fit with every field set. */
-    it.each([1_190, 1_227, 1_264, 1_301])(
-      'stays within the budget at the edge (bodies of %i bytes)',
-      async (size) => {
-        const base = RESOLVED_INCIDENT.incidents[0]!;
-        const incidents = Array.from({ length: 50 }, (_, n) => ({
-          ...base,
-          id: `inc-${n}`,
-          created_at: new Date(Date.UTC(2026, 8, 30) - n * 3_600_000).toISOString(),
-          incident_updates: [{ ...base.incident_updates[0]!, body: 'x'.repeat(size + n) }],
-        }));
-        await serve({ ...RESOLVED_INCIDENT, incidents, scheduled_maintenances: [] });
-
-        // The 50-record feed is at its ceiling, so upstreamCeiling and its notice ride along too.
-        const page = await call({ vendor: 'circleci', limit: 50, offset: 0 });
-        expect(page.payload.notice).toContain('returns at most 50 incidents');
-        expect(page.structuredBytes).toBeLessThanOrEqual(BUDGET);
-        expect(page.contentBytes).toBeLessThanOrEqual(BUDGET);
-        expect(page.structuredBytes).toBeGreaterThan(BUDGET - 4_000);
-      },
-    );
-
-    describe('an incident over the budget on its own', () => {
-      /** The largest circleci incident's 27 updates, repeated past 120 KB with later timestamps. */
-      function oversized(): Incident {
-        const feed = heavy('circleci');
-        const source = feed.incidents.find((i) => i.id === '6cfhhlr4rmm0')!;
-        const updates: Incident['incident_updates'] = [];
-        for (let round = 0; JSON.stringify(updates).length < 120_000; round++) {
-          for (const [n, u] of source.incident_updates.entries()) {
-            updates.push({
-              ...u,
-              id: `u-${round}-${n}`,
-              created_at: new Date(Date.parse(u.created_at) + round * 86_400_000).toISOString(),
-              affected_components: round === 0 ? u.affected_components : null,
-            });
-          }
-        }
-        return { ...source, incident_updates: updates };
-      }
-
-      const small = {
-        ...RESOLVED_INCIDENT.incidents[0]!,
-        id: 'inc-after',
-        created_at: '2020-01-01T00:00:00Z',
+        id: 'webhooks-delay',
+        name: 'Delayed deliveries',
+        created_at: at(3),
+        incident_updates: [
+          {
+            ...investigating,
+            id: 'w1',
+            created_at: at(3),
+            affected_components: [{ ...investigating.affected_components![0]!, name: 'Webhooks' }],
+          },
+          {
+            ...investigating,
+            id: 'w2',
+            status: 'monitoring',
+            created_at: at(4),
+            affected_components: null,
+          },
+          { ...resolved, id: 'w3', created_at: at(5) },
+        ],
       };
-
-      it('returns alone with its newest updates, counting the oldest it left out', async () => {
-        const big = oversized();
-        const total = big.incident_updates.length;
-        await serve({ ...RESOLVED_INCIDENT, incidents: [big, small], scheduled_maintenances: [] });
-
-        const page = await call({ vendor: 'circleci', limit: 20 });
-
-        expect(page.structuredBytes).toBeLessThanOrEqual(BUDGET);
-        expect(page.contentBytes).toBeLessThanOrEqual(BUDGET);
-        const [inc] = page.payload.incidents;
-        expect(page.payload.incidents).toHaveLength(1);
-        const kept = inc!.updates.length;
-        expect(kept).toBeGreaterThan(0);
-        expect(inc!.updates_omitted).toBe(total - kept);
-        // The newest updates, oldest first, ending at the newest the vendor published.
-        const newest = [...big.incident_updates]
-          .sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at))
-          .slice(total - kept)
-          .map((u) => u.created_at);
-        expect(inc!.updates.map((u) => u.created_at)).toEqual(newest);
-        // Components count toward the budget but stay whole.
-        expect(inc!.affected_components).toEqual(
-          big.incident_updates[0]!.affected_components!.map((c) => c.name),
-        );
-        expect(page.text).toContain(
-          `**Updates (${kept} of ${total}, ${total - kept} oldest omitted):**`,
-        );
-
-        // The incident after it is the next page, and both notices share one string.
-        expect(page.payload).toMatchObject({ truncated: true, shown: 1, cap: 20, nextOffset: 1 });
-        expect(page.payload.notice).toContain('Showing incidents 1–1 of 2;');
-        expect(page.payload.notice).toContain(
-          `its ${total - kept} oldest updates were left out (updates_omitted). Call again with the same arguments plus offset: 0, limit: 1, full_updates: true to read every update.`,
-        );
-        expect(page.text.split(page.payload.notice!)).toHaveLength(2);
-        const next = await call({ vendor: 'circleci', limit: 20, offset: 1 });
-        expect(next.payload.incidents.map((i) => i.id)).toEqual(['inc-after']);
+      // Matched on its title, with no update at all.
+      const silent: Incident = {
+        ...base,
+        id: 'webhooks-silent',
+        name: 'Webhooks paused',
+        created_at: at(2),
+        incident_updates: [],
+      };
+      const unrelated: Incident = { ...base, id: 'api', created_at: at(6) };
+      await serve({
+        ...RESOLVED_INCIDENT,
+        incidents: [unrelated, delayed, silent],
+        scheduled_maintenances: [],
       });
 
-      it('returns every update with full_updates: true, as the notice says', async () => {
-        const big = oversized();
-        await serve({ ...RESOLVED_INCIDENT, incidents: [big, small], scheduled_maintenances: [] });
-
-        // The recipe the trim notice prints, run verbatim: same arguments plus these three.
-        const args = { vendor: 'circleci', limit: 20 };
-        const page = await call({ ...args, offset: 0, limit: 1, full_updates: true });
-
-        const [inc] = page.payload.incidents;
-        expect(inc!.updates).toHaveLength(big.incident_updates.length);
-        expect(inc!.updates_omitted).toBeUndefined();
-        expect(page.text).toContain(`**Updates (${big.incident_updates.length}):**`);
-        // The caller asked for the whole record, so the budget no longer bounds it.
-        expect(page.structuredBytes).toBeGreaterThan(BUDGET);
-        expect(page.payload.notice).not.toContain('updates_omitted');
+      const read = async (updates: 'latest' | 'all') => ({
+        whole: await call({ vendor: 'circleci', match: 'webhooks', updates }),
+        first: await call({ vendor: 'circleci', match: 'webhooks', limit: 1, updates }),
       });
+      const latest = await read('latest');
+      const all = await read('all');
+
+      const shape = (p: Payload) =>
+        p.incidents.map(({ id, affected_components, update_count, source }) => ({
+          id,
+          affected_components,
+          update_count,
+          source,
+        }));
+      expect(shape(latest.whole.payload)).toEqual([
+        { id: 'webhooks-delay', affected_components: ['Webhooks'], update_count: 3, source: 'api' },
+        { id: 'webhooks-silent', affected_components: [], update_count: 0, source: 'api' },
+      ]);
+      expect(shape(all.whole.payload)).toEqual(shape(latest.whole.payload));
+      for (const { first } of [latest, all]) {
+        expect(first.payload).toMatchObject({
+          truncated: true,
+          shown: 1,
+          cap: 1,
+          totalCount: 2,
+          nextOffset: 1,
+          notice: paging(1, 1, 2),
+        });
+      }
+
+      // Only the updates differ: the newest one, or the whole timeline.
+      const statuses = (p: Payload) => p.incidents.map((i) => i.updates.map((u) => u.status));
+      expect(statuses(latest.whole.payload)).toEqual([['resolved'], []]);
+      expect(statuses(all.whole.payload)).toEqual([
+        ['investigating', 'monitoring', 'resolved'],
+        [],
+      ]);
+      expect(latest.whole.text).toContain('**Updates (1 of 3):**');
+      expect(all.whole.text).toContain('**Updates (3):**');
+      for (const { whole } of [latest, all]) {
+        expect(whole.text).toContain('**Components:** Webhooks');
+        expect(whole.text).toContain('**Updates (0):**');
+      }
     });
 
-    it('leaves a page under the budget as it was, with no updates_omitted', async () => {
-      await serve({ ...RESOLVED_INCIDENT, scheduled_maintenances: [] });
-      const ctx = createMockContext({ errors: devopsGetIncidents.errors });
-      const result = await devopsGetIncidents.handler(
-        devopsGetIncidents.input.parse({ vendor: 'circleci', filter: 'resolved' }),
-        ctx,
-      );
+    it('defaults to limit 10 and updates "latest", paging from them', async () => {
+      await serve(doubled(heavy('circleci')));
+      const { payload } = await call({ vendor: 'circleci' });
 
-      expect(result.incidents).toHaveLength(1);
-      expect(Object.keys(result.incidents[0]!)).not.toContain('updates_omitted');
-      expect(getEnrichment(ctx)).toEqual({});
-      const text = (devopsGetIncidents.format!(result)[0] as { text: string }).text;
-      expect(text).toContain('**Updates (2):**');
+      expect(payload).toMatchObject({
+        total_returned: 10,
+        truncated: true,
+        shown: 10,
+        cap: 10,
+        totalCount: 100,
+        nextOffset: 10,
+      });
+      expect(payload.incidents.every((i) => i.updates.length === 1)).toBe(true);
+      const opening = `${paging(1, 10, 100)} The vendor's status API`;
+      expect(payload.notice!.startsWith(opening)).toBe(true);
     });
 
-    it('composes the budget notice with the ceiling and history-gap notices', async () => {
+    it('discloses the feed ceiling the same way at any limit and under either mode', async () => {
+      await serve(doubled(heavy('circleci')));
+      const ceilings = new Set<string>();
+      for (const limit of [1, 10, 50]) {
+        for (const updates of ['latest', 'all'] as const) {
+          const { payload } = await call({ vendor: 'circleci', limit, updates });
+          expect(payload.upstreamCeiling).toBe(50);
+          // 20 maintenance windows, under that feed's ceiling at every limit (#106).
+          expect(payload).not.toHaveProperty('maintenanceCeiling');
+          const opening = `${paging(1, limit, 100)} `;
+          expect(payload.notice!.startsWith(opening)).toBe(true);
+          ceilings.add(payload.notice!.slice(opening.length));
+        }
+      }
+      expect([...ceilings]).toEqual([
+        expect.stringMatching(/^The vendor's status API returns at most 50 incidents per fetch/),
+      ]);
+    });
+
+    it('serves a limit over 50 as 50: the paging sentence, then the clamp, then the ceiling (#69)', async () => {
+      await serve(doubled(heavy('circleci')));
+      const page = await call({ vendor: 'circleci', limit: 500 });
+      const { payload } = page;
+
+      expect(payload).toMatchObject({ total_returned: 50, shown: 50, cap: 50, nextOffset: 50 });
+      const clamp = 'limit 500 is past the maximum of 50; 50 was used.';
+      expect(
+        payload.notice!.startsWith(`${paging(1, 50, 100)} ${clamp} The vendor's status API`),
+      ).toBe(true);
+      expect(page.text.split(payload.notice!)).toHaveLength(2);
+    });
+
+    it('composes the paging sentence with the ceiling and history-gap notices, in that order', async () => {
       const feed = fixture('github-incidents.json') as Feed & { page: { time_zone?: string } };
       delete feed.page.time_zone;
       await serve(feed);
 
-      const { payload, structuredBytes, contentBytes, text } = await call({
+      const { payload, text } = await call({
         vendor: 'github',
         filter: 'resolved',
         since: '2026-01-01',
-        limit: 50,
+        limit: 20,
       });
 
-      expect(structuredBytes).toBeLessThanOrEqual(BUDGET);
-      expect(contentBytes).toBeLessThanOrEqual(BUDGET);
-      expect(payload.notice).toMatch(
-        /^Showing incidents 1–\d+ of 50; this page stopped at the 64,000-byte response size budget short of limit 50\. .*returns at most 50 incidents per fetch.*names no page time zone/,
+      expect(payload).toMatchObject({ shown: 20, totalCount: 50, nextOffset: 20 });
+      const opening = paging(1, 20, 50);
+      expect(payload.notice!.startsWith(opening)).toBe(true);
+      expect(payload.notice!.slice(opening.length)).toMatch(
+        /^ .*returns at most 50 incidents per fetch.*names no page time zone/,
       );
       expect(text.split(payload.notice!)).toHaveLength(2);
     });
 
-    it('holds a clamped limit to the budget on both surfaces, its notice included (#69)', async () => {
-      await serve(heavy('circleci'));
-      const page = await call({ vendor: 'circleci', limit: 500 });
+    it('returns an empty page past the end with the same notice under either mode', async () => {
+      await serve(heavy('gcp'));
+      const notice =
+        'offset 7 is past the end of this result: filter "all" matched 7 incidents for CircleCI, so the valid offsets are 0–6. Call again with a lower offset.';
+      for (const updates of ['latest', 'all'] as const) {
+        const { payload, text } = await call({ vendor: 'circleci', offset: 7, updates });
+        expect(payload).toMatchObject({ incidents: [], total_returned: 0, notice });
+        expect(text).toContain('No incidents matched this filter.');
+        expect(text.split(notice)).toHaveLength(2);
+      }
+    });
 
-      expect(page.structuredBytes).toBeLessThanOrEqual(BUDGET);
-      expect(page.contentBytes).toBeLessThanOrEqual(BUDGET);
-      const { payload } = page;
-      expect(payload.cap).toBe(50);
-      expect(payload.notice).toContain('short of limit 50.');
-      expect(payload.notice).toContain('limit 500 is past the maximum of 50; 50 was used.');
-      expect(page.text.split(payload.notice!)).toHaveLength(2);
+    it('rejects full_updates by name, and an updates mode it does not define', async () => {
+      const { _mockFetchIncidents } = (await import(
+        '@/services/statuspage/statuspage-service.js'
+      )) as unknown as { _mockFetchIncidents: ReturnType<typeof vi.fn> };
+      _mockFetchIncidents.mockClear();
+
+      const removed = await runToolContract(devopsGetIncidents, {
+        vendor: 'circleci',
+        full_updates: true,
+      } as never);
+      expect(removed.isError).toBe(true);
+      expect(removed.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.InvalidParams,
+          data: {
+            reason: 'invalid_arguments',
+            issues: [{ code: 'unrecognized_keys', keys: ['full_updates'] }],
+          },
+        },
+      });
+      const text = removed.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+      expect(text).toContain('Unrecognized key: "full_updates"');
+      expect(text).toContain(
+        'This tool accepts: vendor, filter, limit, offset, since, until, match, updates.',
+      );
+
+      const mode = await runToolContract(devopsGetIncidents, {
+        vendor: 'circleci',
+        updates: 'none',
+      } as never);
+      expect(mode.isError).toBe(true);
+      expect(mode.structuredContent).toMatchObject({
+        error: { data: { issues: [{ code: 'invalid_value', path: ['updates'] }] } },
+      });
+      expect(_mockFetchIncidents).not.toHaveBeenCalled();
+    });
+
+    /**
+     * A page that mixes v2 and history-archive records, read through since by the real
+     * Statuspage service down to the fetch fake.
+     */
+    describe('with history-archive records', () => {
+      const http = createFetchMock();
+      const GITHUB = 'https://www.githubstatus.com';
+
+      beforeEach(async () => {
+        vi.useFakeTimers({ toFake: ['Date'] });
+        vi.setSystemTime(new Date('2026-09-25T05:00:00Z'));
+        http.reset();
+        http.install();
+        await useRealStatuspageService();
+        http.route(
+          {
+            match: `${GITHUB}/api/v2/incidents.json`,
+            respond: () => Response.json(fixture('github-incidents.json')),
+          },
+          {
+            match: `${GITHUB}/api/v2/scheduled-maintenances.json`,
+            respond: () => Response.json(fixture('github-scheduled-maintenances.json')),
+          },
+        );
+        for (let page = 1; page <= 5; page++) {
+          http.route({
+            match: `${GITHUB}/history.json?page=${page}`,
+            respond: () => Response.json(fixture(`github-history-p${page}.json`)),
+          });
+        }
+      });
+
+      afterEach(() => {
+        http.restore();
+        vi.useRealTimers();
+      });
+
+      it('gives each history record update_count 1 under either mode, the result otherwise the same', async () => {
+        const read = async (updates: 'latest' | 'all') =>
+          (
+            await walk({
+              vendor: 'github',
+              filter: 'resolved',
+              since: '2025-09-25',
+              limit: 50,
+              updates,
+            })
+          ).map((p) => p.payload);
+        const latest = await read('latest');
+        const all = await read('all');
+        const records = (pages: Payload[]) => pages.flatMap((p) => p.incidents);
+
+        expect(latest.length).toBeGreaterThan(1);
+        for (const pages of [latest, all]) {
+          const history = records(pages).filter((i) => i.source === 'history');
+          expect(history.length).toBeGreaterThan(0);
+          for (const inc of history) {
+            expect(inc.update_count).toBe(1);
+            expect(inc.updates).toHaveLength(1);
+          }
+        }
+        const shape = (pages: Payload[]) => ({
+          paging: pages.map((p) => [p.totalCount, p.nextOffset, p.notice]),
+          incidents: records(pages).map(({ id, source, affected_components, update_count }) => ({
+            id,
+            source,
+            affected_components,
+            update_count,
+          })),
+        });
+        expect(shape(all)).toEqual(shape(latest));
+        expect(records(latest).every((i) => i.updates.length <= 1)).toBe(true);
+        expect(records(all).some((i) => i.updates.length > 1)).toBe(true);
+      });
     });
   });
 
   describe('limit clamp (#69)', () => {
     /**
-     * 60 small records, newest first as `inc-1`…`inc-60`, so paging — not the size budget —
-     * ends a page: 45 incidents (under the feed's own 50-incident ceiling, so no ceiling
-     * notice) and 15 older maintenance windows, merged under filter "all".
+     * 60 small records, newest first as `inc-1`…`inc-60`: 45 incidents (under the feed's
+     * own 50-incident ceiling, so no ceiling notice) and 15 older maintenance windows,
+     * merged under filter "all".
      */
     const record = (n: number) => ({
       ...RESOLVED_INCIDENT.incidents[0]!,
@@ -5242,8 +5879,12 @@ describe('devopsGetIncidents', () => {
 
   it('names the backends whose scheduled filter lists completed maintenance windows (#85, #98)', () => {
     const filter = devopsGetIncidents.input.shape.filter.description ?? '';
+    // Statuspage's list holds the 50 most recent windows by start (#106).
     expect(filter).toContain(
-      'scheduled: only maintenance windows — upcoming and in-progress ones, plus completed ones on Atlassian Statuspage, incident.io ("fly-io", "supabase"), Firehydrant ("redis-cloud"), and Datadog ("datadog", "datadog-eu1") vendors; Status.io vendors ("gitlab", "neon") list upcoming and in-progress windows only.',
+      'scheduled: only maintenance windows — upcoming and in-progress ones, plus completed ones on Atlassian Statuspage (the 50 most recent windows by start; maintenanceCeiling marks a list at that cap), incident.io ("fly-io", "supabase"), Firehydrant ("redis-cloud"), and Datadog ("datadog", "datadog-eu1") vendors; Status.io vendors ("gitlab", "neon") list upcoming and in-progress windows only.',
+    );
+    expect(devopsGetIncidents.description).toContain(
+      'maintenanceCeiling does the same for maintenance windows, which Atlassian Statuspage vendors list 50 at most, the most recent by start.',
     );
     expect(devopsGetIncidents.description).toContain(
       'or maintenance windows: upcoming and in-progress ones, plus completed ones on Atlassian Statuspage, incident.io, Firehydrant, and Datadog vendors (Status.io vendors list upcoming and in-progress only).',
@@ -6108,5 +6749,257 @@ describe('an empty resolved with a date range names the suggested filters that t
     const text = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
     expect(text.split(notice)).toHaveLength(2);
     expect(http.calls.map((c) => c.request.url)).toEqual([feed]);
+  });
+});
+
+/**
+ * The caller's cancellation (#105): a cancelled call sends no further request, the one in
+ * flight is aborted with the caller's reason, and the handler rejects with that reason —
+ * no history gap, no maintenance-list gap. The mocked Statuspage service is routed to a
+ * real one that forwards every argument, so the signal runs down to the fetch fake.
+ */
+describe('devops_get_incidents: caller cancellation (#105)', () => {
+  const http = createFetchMock();
+  const GITHUB = 'https://www.githubstatus.com';
+  const SUPABASE_SUMMARY = 'https://status.supabase.com/proxy/status.supabase.com';
+  const reason = new Error('caller cancelled');
+  let caller: AbortController;
+  let abortedWith: unknown[];
+
+  const requested = () => http.calls.map((c) => c.request.url);
+  const historyRequests = () => requested().filter((url) => url.includes('/history.json'));
+  const windowRequests = () => requested().filter((url) => url.includes('/incidents?start_at='));
+  const adapterCapture = (name: string): unknown =>
+    JSON.parse(
+      readFileSync(
+        new URL(
+          `../../../services/status-adapters/fixtures/incidentio-${name}.json`,
+          import.meta.url,
+        ),
+        'utf-8',
+      ),
+    );
+
+  beforeEach(async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    vi.setSystemTime(new Date('2026-09-25T05:00:00Z'));
+    caller = new AbortController();
+    abortedWith = [];
+    http.reset();
+    http.install();
+    const actual = await vi.importActual<
+      typeof import('@/services/statuspage/statuspage-service.js')
+    >('@/services/statuspage/statuspage-service.js');
+    const real = new actual.StatuspageService();
+    const mocks = (await import('@/services/statuspage/statuspage-service.js')) as unknown as {
+      _mockFetchIncidents: ReturnType<typeof vi.fn>;
+      _mockFetchScheduledMaintenances: ReturnType<typeof vi.fn>;
+      _mockFetchHistory: ReturnType<typeof vi.fn>;
+    };
+    mocks._mockFetchIncidents.mockImplementation(
+      (...args: Parameters<typeof real.fetchIncidents>) => real.fetchIncidents(...args),
+    );
+    mocks._mockFetchScheduledMaintenances.mockImplementation(
+      (...args: Parameters<typeof real.fetchScheduledMaintenances>) =>
+        real.fetchScheduledMaintenances(...args),
+    );
+    mocks._mockFetchHistory.mockImplementation((...args: Parameters<typeof real.fetchHistory>) =>
+      real.fetchHistory(...args),
+    );
+  });
+
+  afterEach(() => {
+    http.restore();
+    vi.useRealTimers();
+  });
+
+  /**
+   * Answer `body`, unless `abortHere`: then abort the caller from inside the fake and hold
+   * the request, which rejects on its own abort, recording that abort's reason, or answers
+   * after 500 ms — inside the 1 s fetch timeout — so a call that never sees the caller's
+   * abort still finishes.
+   */
+  function answer(request: Request, body: unknown, abortHere: boolean) {
+    if (!abortHere) return Response.json(body);
+    caller.abort(reason);
+    return new Promise<Response>((resolve, reject) => {
+      const timer = setTimeout(() => resolve(Response.json(body)), 500);
+      request.signal.addEventListener(
+        'abort',
+        () => {
+          clearTimeout(timer);
+          abortedWith.push(request.signal.reason);
+          reject(request.signal.reason);
+        },
+        { once: true },
+      );
+    });
+  }
+
+  /** History page N is the quarter N−1 before the clock's, with no records. */
+  function historyPage(page: number) {
+    const quarter = 2026 * 4 + 2 - (page - 1);
+    const month = String((quarter % 4) * 3 + 1).padStart(2, '0');
+    return { start_time: `${Math.floor(quarter / 4)}-${month}-01T00:00:00Z`, months: [] };
+  }
+
+  function routeGithub(abortAt: (url: string) => boolean) {
+    http.route(
+      {
+        match: `${GITHUB}/api/v2/incidents.json`,
+        respond: (request) =>
+          answer(request, fixture('github-incidents.json'), abortAt(request.url)),
+      },
+      {
+        match: `${GITHUB}/api/v2/scheduled-maintenances.json`,
+        respond: (request) =>
+          answer(request, fixture('github-scheduled-maintenances.json'), abortAt(request.url)),
+      },
+      {
+        match: (request) => request.url.startsWith(`${GITHUB}/history.json?page=`),
+        respond: (request) => {
+          const page = Number(new URL(request.url).searchParams.get('page'));
+          return answer(request, historyPage(page), abortAt(request.url));
+        },
+      },
+    );
+  }
+
+  function routeSupabase(abortAt: (url: string) => boolean) {
+    http.route({
+      match: (request) => request.url.startsWith(SUPABASE_SUMMARY),
+      respond: (request) => {
+        const body =
+          request.url === SUPABASE_SUMMARY
+            ? adapterCapture('supabase-summary')
+            : request.url === `${SUPABASE_SUMMARY}/incidents`
+              ? adapterCapture('supabase-incidents')
+              : { incidents: [] };
+        return answer(request, body, abortAt(request.url));
+      },
+    });
+  }
+
+  /** The handler's value or rejection, called directly on the caller's signal. */
+  async function call(args: Record<string, unknown>): Promise<unknown> {
+    const ctx = createMockContext({ errors: devopsGetIncidents.errors, signal: caller.signal });
+    const settled = Promise.resolve(
+      devopsGetIncidents.handler(devopsGetIncidents.input.parse(args), ctx),
+    ).then(
+      (result) => result,
+      (err: unknown) => err,
+    );
+    await vi.advanceTimersByTimeAsync(500);
+    return settled;
+  }
+
+  function expectCancelled(outcome: unknown) {
+    expect(outcome).toBe(reason);
+    expect(abortedWith).toHaveLength(1);
+    expect(abortedWith[0]).toBe(reason);
+  }
+
+  it('requests no history page after an abort while page 2 is in flight', async () => {
+    routeGithub((url) => url === `${GITHUB}/history.json?page=2`);
+    expectCancelled(await call({ vendor: 'github', since: '2025-01-01', filter: 'all' }));
+    expect(historyRequests()).toEqual([
+      `${GITHUB}/history.json?page=1`,
+      `${GITHUB}/history.json?page=2`,
+    ]);
+  });
+
+  it('requests no quarter window after an abort while the second is in flight', async () => {
+    let windows = 0;
+    routeSupabase((url) => url.includes('/incidents?start_at=') && ++windows === 2);
+    expectCancelled(await call({ vendor: 'supabase', since: '2025-01-01', filter: 'all' }));
+    expect(windowRequests()).toHaveLength(2);
+  });
+
+  /**
+   * Under `resolved` a failed maintenance read costs only the archive, so the incident read
+   * here answers without a request, before the abort, and the maintenance read is the one
+   * the abort reaches: a cancellation folded in as that failure would answer with a gap.
+   */
+  it('rejects rather than read an aborted maintenance list as a gap under resolved', async () => {
+    const { _mockFetchIncidents } = (await import(
+      '@/services/statuspage/statuspage-service.js'
+    )) as unknown as { _mockFetchIncidents: ReturnType<typeof vi.fn> };
+    _mockFetchIncidents.mockResolvedValue({
+      data: fixture('github-incidents.json'),
+      cached: false,
+    });
+    routeGithub((url) => url === `${GITHUB}/api/v2/scheduled-maintenances.json`);
+
+    expectCancelled(await call({ vendor: 'github', since: '2025-01-01', filter: 'resolved' }));
+    expect(requested()).toEqual([`${GITHUB}/api/v2/scheduled-maintenances.json`]);
+  });
+
+  /**
+   * A caller's reason shaped like a 404 is still the caller's abort, never the page saying
+   * it publishes no maintenance feed: once the incident read has answered, a reading by the
+   * error's shape would return a result with no maintenance windows instead of rejecting.
+   */
+  it.each(['all', 'scheduled'])(
+    'rejects on a 404-shaped reason during the maintenance read under %s',
+    async (filter) => {
+      const notServed = new McpError(
+        JsonRpcErrorCode.ServiceUnavailable,
+        `HTTP 404 from ${GITHUB}/api/v2/scheduled-maintenances.json`,
+        { reason: 'statuspage_unavailable', status: 404 },
+      );
+      const { _mockFetchIncidents } = (await import(
+        '@/services/statuspage/statuspage-service.js'
+      )) as unknown as { _mockFetchIncidents: ReturnType<typeof vi.fn> };
+      _mockFetchIncidents.mockResolvedValue({
+        data: fixture('github-incidents.json'),
+        cached: false,
+      });
+      http.route({
+        match: `${GITHUB}/api/v2/scheduled-maintenances.json`,
+        respond: async (request) => {
+          // The incident read has answered by the next macrotask; then the caller aborts.
+          await new Promise((resolve) => setImmediate(resolve));
+          caller.abort(notServed);
+          return new Promise<Response>((_resolve, reject) => {
+            request.signal.addEventListener('abort', () => reject(request.signal.reason), {
+              once: true,
+            });
+            if (request.signal.aborted) reject(request.signal.reason);
+          });
+        },
+      });
+
+      expect(await call({ vendor: 'github', filter })).toBe(notServed);
+    },
+  );
+
+  it.each([
+    ['github', { since: '2025-01-01', filter: 'all' }],
+    ['github', { since: '2025-01-01', filter: 'resolved' }],
+    ['github', { filter: 'scheduled' }],
+    // No since, so the call also reads the page's data_available_since.
+    ['supabase', { filter: 'all' }],
+  ])('%s %j sends no request on an already-aborted signal', async (vendor, args) => {
+    routeGithub(() => false);
+    routeSupabase(() => false);
+    caller.abort(reason);
+
+    expect(await call({ vendor, ...args })).toBe(reason);
+    expect(requested()).toEqual([]);
+  });
+
+  it('answers RequestCancelled through the contract', async () => {
+    routeGithub((url) => url === `${GITHUB}/history.json?page=2`);
+    const result = await runToolContract(
+      devopsGetIncidents,
+      { vendor: 'github', since: '2025-01-01', filter: 'all' },
+      { context: { signal: caller.signal } },
+    );
+
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.RequestCancelled, message: 'caller cancelled' },
+    });
+    expect(historyRequests()).toHaveLength(2);
   });
 });

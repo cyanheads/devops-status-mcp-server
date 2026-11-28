@@ -340,8 +340,9 @@ describe('fetchVendorIncidents / fetchVendorScheduledMaintenances dispatch', () 
   it('slack, aws, gcp, azure and azure-devops maintenances are empty and skip the network', async () => {
     const before = vi.mocked(fetch).mock.calls.length;
     for (const slug of ['slack', 'aws', 'gcp', 'azure', 'azure-devops']) {
-      const { data } = await fetchVendorScheduledMaintenances(resolve(slug));
+      const { data, upstreamMaintenances } = await fetchVendorScheduledMaintenances(resolve(slug));
       expect(data.scheduled_maintenances, slug).toHaveLength(0);
+      expect(upstreamMaintenances, slug).toEqual([]);
     }
     expect(vi.mocked(fetch).mock.calls.length).toBe(before);
   });
@@ -354,8 +355,10 @@ describe('fetchVendorIncidents / fetchVendorScheduledMaintenances dispatch', () 
  */
 describe('backendHistory', () => {
   it('statuspage caps at 50 records and serves both resolved history and maintenances', () => {
+    // scheduled-maintenances.json returns the 50 most recent windows by start, unpaged.
     expect(backendHistory('statuspage')).toEqual({
       incidentCeiling: 50,
+      maintenanceCeiling: 50,
       resolved: 'full',
       scheduledMaintenance: true,
       historyPages: true,
@@ -367,6 +370,7 @@ describe('backendHistory', () => {
     // fetchSlackScheduledMaintenances returns empty without a network call.
     expect(backendHistory('slack')).toEqual({
       incidentCeiling: 50,
+      maintenanceCeiling: null,
       resolved: 'full',
       scheduledMaintenance: false,
       historyPages: false,
@@ -378,6 +382,7 @@ describe('backendHistory', () => {
     // A status-0 event maps to 'resolved' and stays listed for hours before dropping off.
     expect(backendHistory('aws')).toEqual({
       incidentCeiling: null,
+      maintenanceCeiling: null,
       resolved: 'current',
       scheduledMaintenance: false,
       historyPages: false,
@@ -388,6 +393,7 @@ describe('backendHistory', () => {
   it('statusio serves current incidents only, plus maintenance windows', () => {
     expect(backendHistory('statusio')).toEqual({
       incidentCeiling: null,
+      maintenanceCeiling: null,
       resolved: 'current',
       scheduledMaintenance: true,
       historyPages: false,
@@ -400,6 +406,7 @@ describe('backendHistory', () => {
     // fetchGcpScheduledMaintenances returns empty without a network call.
     expect(backendHistory('gcp')).toEqual({
       incidentCeiling: null,
+      maintenanceCeiling: null,
       resolved: 'full',
       scheduledMaintenance: false,
       historyPages: false,
@@ -411,6 +418,7 @@ describe('backendHistory', () => {
     // mapAzureItem pins every item to 'investigating'; a resolved item leaves the feed.
     expect(backendHistory('azure')).toEqual({
       incidentCeiling: null,
+      maintenanceCeiling: null,
       resolved: 'none',
       scheduledMaintenance: false,
       historyPages: false,
@@ -421,6 +429,7 @@ describe('backendHistory', () => {
   it('firehydrant is unbounded — the payload carries the whole history', () => {
     expect(backendHistory('firehydrant')).toEqual({
       incidentCeiling: null,
+      maintenanceCeiling: null,
       resolved: 'full',
       scheduledMaintenance: true,
       historyPages: false,
@@ -431,6 +440,7 @@ describe('backendHistory', () => {
   it('datadog is unbounded — config.json carries the whole history and the maintenance windows', () => {
     expect(backendHistory('datadog')).toEqual({
       incidentCeiling: null,
+      maintenanceCeiling: null,
       resolved: 'full',
       scheduledMaintenance: true,
       historyPages: false,
@@ -443,6 +453,7 @@ describe('backendHistory', () => {
     // its quarter windows past that, so the windowed feed is the page's archive.
     expect(backendHistory('incidentio')).toEqual({
       incidentCeiling: null,
+      maintenanceCeiling: null,
       resolved: 'full',
       scheduledMaintenance: true,
       historyPages: true,
@@ -455,6 +466,7 @@ describe('backendHistory', () => {
     // fetchAzureDevOpsScheduledMaintenances returns empty without a network call.
     expect(backendHistory('azure-devops')).toEqual({
       incidentCeiling: null,
+      maintenanceCeiling: null,
       resolved: 'full',
       scheduledMaintenance: false,
       historyPages: false,
@@ -480,6 +492,30 @@ describe('backendHistory', () => {
       ] as const
     ).filter((t) => backendHistory(t).incidentCeiling !== null);
     expect(withCeiling).toEqual(['statuspage', 'slack']);
+  });
+
+  it('only statuspage declares a maintenance-feed ceiling (#106)', () => {
+    /**
+     * Status.io serves its active and upcoming windows, Firehydrant and Datadog the whole
+     * history, incident.io the last 90 days by age; Slack, AWS, Google Cloud, Azure, and
+     * Azure DevOps publish none. A wrong null hides a full 50-window list as complete.
+     */
+    const withCeiling = (
+      [
+        'statuspage',
+        'slack',
+        'aws',
+        'gcp',
+        'azure',
+        'azure-devops',
+        'statusio',
+        'firehydrant',
+        'datadog',
+        'incidentio',
+      ] as const
+    ).filter((t) => backendHistory(t).maintenanceCeiling !== null);
+    expect(withCeiling).toEqual(['statuspage']);
+    expect(backendHistory('statuspage').maintenanceCeiling).toBe(50);
   });
 
   it('only statuspage and incidentio read history past their default feed', () => {
@@ -541,6 +577,8 @@ describe('backendHistory', () => {
       expect(typeof history.scheduledMaintenance, apiType).toBe('boolean');
       expect(typeof history.historyPages, apiType).toBe('boolean');
       expect(typeof history.wholeHistory, apiType).toBe('boolean');
+      const ceiling = history.maintenanceCeiling;
+      expect(ceiling === null || (Number.isInteger(ceiling) && ceiling > 0), apiType).toBe(true);
     }
   });
 });
@@ -683,6 +721,11 @@ describe('component-scoped entry (sendgrid, #54)', () => {
 
     const maintenances = await fetchVendorScheduledMaintenances(resolve('sendgrid'));
     expect(maintenances.data.scheduled_maintenances).toHaveLength(4);
+    // The maintenance ceiling and the list's start read the feed as Twilio published it (#106).
+    expect(maintenances.upstreamMaintenances.map((m) => m.id)).toEqual(
+      summary.scheduled_maintenances.map((m) => m.id),
+    );
+    expect(maintenances.upstreamMaintenances).toHaveLength(32);
 
     expect(fetchedPaths()).toEqual(
       expect.arrayContaining([
@@ -702,10 +745,31 @@ describe('component-scoped entry (sendgrid, #54)', () => {
     expect(fetchedPaths()).toEqual(['/api/v2/incidents.json']);
   });
 
+  it('reports the unscoped maintenance feed for an ordinary entry too (#106)', async () => {
+    const summary = summaryCapture();
+    serve({
+      '/api/v2/scheduled-maintenances.json': {
+        page: summary.page,
+        scheduled_maintenances: summary.scheduled_maintenances,
+      },
+    });
+    const { data, upstreamMaintenances } = await fetchVendorScheduledMaintenances(
+      resolve('twilio'),
+    );
+    expect(data.scheduled_maintenances).toHaveLength(32);
+    expect(upstreamMaintenances).toBe(data.scheduled_maintenances);
+    expect(fetchedPaths()).toEqual(['/api/v2/scheduled-maintenances.json']);
+  });
+
   it('reads no history archive for a scoped entry — archive records carry no components', () => {
+    // Both feed ceilings stay: they are counted on the unscoped feeds.
     expect(vendorHistory(resolve('sendgrid'))).toEqual({
       ...backendHistory('statuspage'),
       historyPages: false,
+    });
+    expect(vendorHistory(resolve('sendgrid'))).toMatchObject({
+      incidentCeiling: 50,
+      maintenanceCeiling: 50,
     });
     expect(vendorHistory(resolve('twilio'))).toEqual(backendHistory('statuspage'));
   });
@@ -963,5 +1027,53 @@ describe('raw URL classification (#103)', () => {
       expect(rawTargetRejection(resolve(BASE))).toBeNull();
       expect(rawTargetRejection(resolve('gitlab'))).toBeNull();
     });
+  });
+});
+
+/**
+ * The caller's cancellation reaches every backend's requests (#105): on an already-aborted
+ * signal no read sends a request, and each rejects with the caller's reason. A backend that
+ * publishes no maintenance feed answers its empty list without a request, as it always does.
+ */
+describe("the caller's cancellation (#105)", () => {
+  const reason = new Error('caller cancelled');
+  /** One entry per api_type, plus a component-scoped entry and a raw URL. */
+  const TARGETS = [
+    'github',
+    'sendgrid',
+    'https://status.example.com',
+    'gitlab',
+    'slack',
+    'aws',
+    'gcp',
+    'azure',
+    'azure-devops',
+    'redis-cloud',
+    'datadog',
+    'clerk',
+  ];
+  const NO_MAINTENANCE_FEED = new Set(['slack', 'aws', 'gcp', 'azure', 'azure-devops']);
+
+  it('covers every api_type in the registry', () => {
+    expect(new Set(TARGETS.map((input) => resolve(input).api_type))).toEqual(
+      new Set(VENDOR_REGISTRY.map((entry) => entry.api_type)),
+    );
+  });
+
+  it.each(TARGETS)('%s: an aborted signal sends no request on any read', async (input) => {
+    const caller = new AbortController();
+    caller.abort(reason);
+    const target = resolve(input);
+    const options = { signal: caller.signal };
+
+    await expect(fetchVendorSummary(target, options)).rejects.toBe(reason);
+    await expect(fetchVendorIncidents(target, options)).rejects.toBe(reason);
+    const maintenances = fetchVendorScheduledMaintenances(target, options);
+    if (NO_MAINTENANCE_FEED.has(target.api_type)) {
+      await expect(maintenances).resolves.toMatchObject({ data: { scheduled_maintenances: [] } });
+    } else {
+      await expect(maintenances).rejects.toBe(reason);
+    }
+    expect(vi.mocked(fetch)).not.toHaveBeenCalled();
   });
 });

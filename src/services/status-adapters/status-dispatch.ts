@@ -71,6 +71,12 @@ import {
 
 type Fetched<T> = Promise<{ data: T; cached: boolean }>;
 
+/**
+ * The caller's cancellation, which every fetch below passes down to its request: once
+ * `signal` aborts, no request is sent and the one in flight is abandoned.
+ */
+type FetchOptions = { signal?: AbortSignal };
+
 /** What a raw-URL caller is told to pass when its host names no registry entry. */
 const STATUSPAGE_NOT_FOUND_RECOVERY =
   "Pass the vendor's registry slug (devops_list_vendors lists them) or the base URL of a page hosted on Atlassian Statuspage.";
@@ -169,60 +175,70 @@ async function readStatuspage<T>(
 }
 
 /** The backend's summary for a resolved vendor, before any component scope. */
-function backendSummary(vendor: ResolvedVendor): Fetched<StatuspageSummaryResponse> {
+function backendSummary(
+  vendor: ResolvedVendor,
+  options: FetchOptions,
+): Fetched<StatuspageSummaryResponse> {
   switch (vendor.api_type) {
     case 'statuspage':
-      return readStatuspage(vendor, (s) => s.fetchSummary(vendor.url), true);
+      return readStatuspage(vendor, (s) => s.fetchSummary(vendor.url, options), true);
     case 'statusio':
-      return fetchStatusioSummary(vendor);
+      return fetchStatusioSummary(vendor, options);
     case 'slack':
-      return fetchSlackSummary(vendor);
+      return fetchSlackSummary(vendor, options);
     case 'aws':
-      return fetchAwsSummary(vendor);
+      return fetchAwsSummary(vendor, options);
     case 'gcp':
-      return fetchGcpSummary(vendor);
+      return fetchGcpSummary(vendor, options);
     case 'azure':
-      return fetchAzureSummary(vendor);
+      return fetchAzureSummary(vendor, options);
     case 'azure-devops':
-      return fetchAzureDevOpsSummary(vendor);
+      return fetchAzureDevOpsSummary(vendor, options);
     case 'firehydrant':
-      return fetchFirehydrantSummary(vendor);
+      return fetchFirehydrantSummary(vendor, options);
     case 'datadog':
-      return fetchDatadogSummary(vendor);
+      return fetchDatadogSummary(vendor, options);
     case 'incidentio':
-      return fetchIncidentioSummary(vendor);
+      return fetchIncidentioSummary(vendor, options);
   }
 }
 
 /** The backend's incident list for a resolved vendor, before any component scope. */
-function backendIncidents(vendor: ResolvedVendor): Fetched<StatuspageIncidentsResponse> {
+function backendIncidents(
+  vendor: ResolvedVendor,
+  options: FetchOptions,
+): Fetched<StatuspageIncidentsResponse> {
   switch (vendor.api_type) {
     case 'statuspage':
-      return readStatuspage(vendor, (s) => s.fetchIncidents(vendor.url), true);
+      return readStatuspage(vendor, (s) => s.fetchIncidents(vendor.url, options), true);
     case 'statusio':
-      return fetchStatusioIncidents(vendor);
+      return fetchStatusioIncidents(vendor, options);
     case 'slack':
-      return fetchSlackIncidents(vendor);
+      return fetchSlackIncidents(vendor, options);
     case 'aws':
-      return fetchAwsIncidents(vendor);
+      return fetchAwsIncidents(vendor, options);
     case 'gcp':
-      return fetchGcpIncidents(vendor);
+      return fetchGcpIncidents(vendor, options);
     case 'azure':
-      return fetchAzureIncidents(vendor);
+      return fetchAzureIncidents(vendor, options);
     case 'azure-devops':
-      return fetchAzureDevOpsIncidents(vendor);
+      return fetchAzureDevOpsIncidents(vendor, options);
     case 'firehydrant':
-      return fetchFirehydrantIncidents(vendor);
+      return fetchFirehydrantIncidents(vendor, options);
     case 'datadog':
-      return fetchDatadogIncidents(vendor);
+      return fetchDatadogIncidents(vendor, options);
     case 'incidentio':
-      return fetchIncidentioIncidents(vendor);
+      return fetchIncidentioIncidents(vendor, options);
   }
 }
 
-/** The backend's maintenance windows for a resolved vendor, before any component scope. */
+/**
+ * The backend's maintenance windows for a resolved vendor, before any component scope.
+ * Backends that publish none answer without a request, so they take no signal.
+ */
 function backendScheduledMaintenances(
   vendor: ResolvedVendor,
+  options: FetchOptions,
 ): Fetched<StatuspageScheduledMaintenancesResponse> {
   switch (vendor.api_type) {
     case 'statuspage':
@@ -230,9 +246,13 @@ function backendScheduledMaintenances(
        * A 404 here is no proof: Statuspage-compatible pages that serve the rest of the API
        * answer it too. The caller decides it against incidents.json.
        */
-      return readStatuspage(vendor, (s) => s.fetchScheduledMaintenances(vendor.url), false);
+      return readStatuspage(
+        vendor,
+        (s) => s.fetchScheduledMaintenances(vendor.url, options),
+        false,
+      );
     case 'statusio':
-      return fetchStatusioScheduledMaintenances(vendor);
+      return fetchStatusioScheduledMaintenances(vendor, options);
     case 'slack':
       return fetchSlackScheduledMaintenances(vendor);
     case 'aws':
@@ -244,11 +264,11 @@ function backendScheduledMaintenances(
     case 'azure-devops':
       return fetchAzureDevOpsScheduledMaintenances(vendor);
     case 'firehydrant':
-      return fetchFirehydrantScheduledMaintenances(vendor);
+      return fetchFirehydrantScheduledMaintenances(vendor, options);
     case 'datadog':
-      return fetchDatadogScheduledMaintenances(vendor);
+      return fetchDatadogScheduledMaintenances(vendor, options);
     case 'incidentio':
-      return fetchIncidentioScheduledMaintenances(vendor);
+      return fetchIncidentioScheduledMaintenances(vendor, options);
   }
 }
 
@@ -258,8 +278,12 @@ function backendScheduledMaintenances(
  * table — the summary, shared with the status check through the response cache — is
  * what resolves a group id to its name.
  */
-async function scopedComponentIds(vendor: ResolvedVendor, prefix: string): Promise<Set<string>> {
-  const { data } = await backendSummary(vendor);
+async function scopedComponentIds(
+  vendor: ResolvedVendor,
+  prefix: string,
+  options: FetchOptions,
+): Promise<Set<string>> {
+  const { data } = await backendSummary(vendor, options);
   return inScopeComponentIds(data.components, prefix);
 }
 
@@ -269,10 +293,11 @@ async function scopedComponentIds(vendor: ResolvedVendor, prefix: string): Promi
  */
 export async function fetchVendorSummary(
   vendor: ResolvedVendor,
+  options: FetchOptions = {},
 ): Fetched<StatuspageSummaryResponse> {
   const prefix = vendor.component_scope_prefix;
-  if (prefix === undefined) return backendSummary(vendor);
-  const { data, cached } = await backendSummary(vendor);
+  if (prefix === undefined) return backendSummary(vendor, options);
+  const { data, cached } = await backendSummary(vendor, options);
   return { data: scopeSummary(data, prefix, vendor.name), cached };
 }
 
@@ -283,19 +308,22 @@ export async function fetchVendorSummary(
  * count shows whether the feed hit its own ceiling, and their oldest start is how far
  * back the feed reaches.
  */
-export async function fetchVendorIncidents(vendor: ResolvedVendor): Promise<{
+export async function fetchVendorIncidents(
+  vendor: ResolvedVendor,
+  options: FetchOptions = {},
+): Promise<{
   data: StatuspageIncidentsResponse;
   cached: boolean;
   upstreamIncidents: StatuspageIncident[];
 }> {
   const prefix = vendor.component_scope_prefix;
   if (prefix === undefined) {
-    const { data, cached } = await backendIncidents(vendor);
+    const { data, cached } = await backendIncidents(vendor, options);
     return { data, cached, upstreamIncidents: data.incidents };
   }
   const [{ data, cached }, ids] = await Promise.all([
-    backendIncidents(vendor),
-    scopedComponentIds(vendor, prefix),
+    backendIncidents(vendor, options),
+    scopedComponentIds(vendor, prefix, options),
   ]);
   return {
     data: {
@@ -310,15 +338,26 @@ export async function fetchVendorIncidents(vendor: ResolvedVendor): Promise<{
 /**
  * Fetch scheduled maintenances for a resolved vendor via its backend adapter, narrowed
  * to the windows touching the entry's components when it declares a component scope.
+ * `upstreamMaintenances` are the windows the feed returned before that narrowing, as
+ * `upstreamIncidents` are for incidents: their count shows whether the feed hit its own
+ * ceiling, and their earliest start is where the feed's list begins.
  */
 export async function fetchVendorScheduledMaintenances(
   vendor: ResolvedVendor,
-): Fetched<StatuspageScheduledMaintenancesResponse> {
+  options: FetchOptions = {},
+): Promise<{
+  data: StatuspageScheduledMaintenancesResponse;
+  cached: boolean;
+  upstreamMaintenances: StatuspageIncident[];
+}> {
   const prefix = vendor.component_scope_prefix;
-  if (prefix === undefined) return backendScheduledMaintenances(vendor);
+  if (prefix === undefined) {
+    const { data, cached } = await backendScheduledMaintenances(vendor, options);
+    return { data, cached, upstreamMaintenances: data.scheduled_maintenances };
+  }
   const [{ data, cached }, ids] = await Promise.all([
-    backendScheduledMaintenances(vendor),
-    scopedComponentIds(vendor, prefix),
+    backendScheduledMaintenances(vendor, options),
+    scopedComponentIds(vendor, prefix, options),
   ]);
   return {
     data: {
@@ -326,6 +365,7 @@ export async function fetchVendorScheduledMaintenances(
       scheduled_maintenances: scopeRecords(data.scheduled_maintenances, ids),
     },
     cached,
+    upstreamMaintenances: data.scheduled_maintenances,
   };
 }
 
@@ -341,6 +381,12 @@ export type BackendHistory = {
    * null when the feed is unbounded and this server pages it itself.
    */
   incidentCeiling: number | null;
+  /**
+   * Most windows the upstream maintenance feed returns in one fetch, or null when the
+   * feed returns every window it publishes, or the backend publishes none. A feed at
+   * its ceiling leaves out the windows that start before the earliest one it returned.
+   */
+  maintenanceCeiling: number | null;
   /**
    * How far resolved incidents reach back:
    * - `full` — the feed carries resolved incidents (bounded by incidentCeiling).
@@ -376,8 +422,11 @@ export function backendHistory(apiType: ResolvedVendor['api_type']): BackendHist
       // /api/v2/incidents.json returns at most 50 records and ignores ?page=
       // (page 2 comes back with the same first record). The page's own
       // {base_url}/history.json?page=N archive pages back by calendar quarter.
+      // /api/v2/scheduled-maintenances.json returns the 50 most recent windows by
+      // start, completed ones included, and ignores page, per_page, and limit.
       return {
         incidentCeiling: 50,
+        maintenanceCeiling: 50,
         resolved: 'full',
         scheduledMaintenance: true,
         historyPages: true,
@@ -388,6 +437,7 @@ export function backendHistory(apiType: ResolvedVendor['api_type']): BackendHist
       // parameter; fetchSlackScheduledMaintenances is empty with no network call.
       return {
         incidentCeiling: 50,
+        maintenanceCeiling: null,
         resolved: 'full',
         scheduledMaintenance: false,
         historyPages: false,
@@ -399,6 +449,7 @@ export function backendHistory(apiType: ResolvedVendor['api_type']): BackendHist
       // only that far. fetchAwsScheduledMaintenances is empty with no network call.
       return {
         incidentCeiling: null,
+        maintenanceCeiling: null,
         resolved: 'current',
         scheduledMaintenance: false,
         historyPages: false,
@@ -413,6 +464,7 @@ export function backendHistory(apiType: ResolvedVendor['api_type']): BackendHist
       // with no network call.
       return {
         incidentCeiling: null,
+        maintenanceCeiling: null,
         resolved: 'full',
         scheduledMaintenance: false,
         historyPages: false,
@@ -424,6 +476,7 @@ export function backendHistory(apiType: ResolvedVendor['api_type']): BackendHist
       // maintenance data: fetchAzureScheduledMaintenances is empty with no network call.
       return {
         incidentCeiling: null,
+        maintenanceCeiling: null,
         resolved: 'none',
         scheduledMaintenance: false,
         historyPages: false,
@@ -436,6 +489,7 @@ export function backendHistory(apiType: ResolvedVendor['api_type']): BackendHist
       // network call.
       return {
         incidentCeiling: null,
+        maintenanceCeiling: null,
         resolved: 'full',
         scheduledMaintenance: false,
         historyPages: false,
@@ -443,19 +497,22 @@ export function backendHistory(apiType: ResolvedVendor['api_type']): BackendHist
       };
     case 'statusio':
       // The Public Status API serves the page's current incidents plus its active
-      // and upcoming maintenance windows; resolved incidents drop off the feed.
+      // and upcoming maintenance windows, every one of them; resolved incidents and
+      // completed windows drop off the feed.
       return {
         incidentCeiling: null,
+        maintenanceCeiling: null,
         resolved: 'current',
         scheduledMaintenance: true,
         historyPages: false,
         wholeHistory: false,
       };
     case 'firehydrant':
-      // /data/payload.json carries the complete incident history unwindowed —
-      // devops_get_incidents pages it via limit + offset.
+      // /data/payload.json carries the complete incident and maintenance history
+      // unwindowed — devops_get_incidents pages it via limit + offset.
       return {
         incidentCeiling: null,
+        maintenanceCeiling: null,
         resolved: 'full',
         scheduledMaintenance: true,
         historyPages: false,
@@ -466,6 +523,7 @@ export function backendHistory(apiType: ResolvedVendor['api_type']): BackendHist
       // plus its maintenance windows — returned unwindowed, like Firehydrant's payload.
       return {
         incidentCeiling: null,
+        maintenanceCeiling: null,
         resolved: 'full',
         scheduledMaintenance: true,
         historyPages: false,
@@ -478,6 +536,7 @@ export function backendHistory(apiType: ResolvedVendor['api_type']): BackendHist
       // calendar quarter per request, full records, back to `since`. No history.json.
       return {
         incidentCeiling: null,
+        maintenanceCeiling: null,
         resolved: 'full',
         scheduledMaintenance: true,
         historyPages: true,
@@ -489,8 +548,8 @@ export function backendHistory(apiType: ResolvedVendor['api_type']): BackendHist
 /**
  * Feed capabilities for one resolved vendor: its backend's, except that an entry with a
  * component scope reads no history archive — archive records list no components, so
- * they cannot be narrowed to the entry's. The incident ceiling still applies, counted on
- * the unscoped feed.
+ * they cannot be narrowed to the entry's. The incident and maintenance ceilings still
+ * apply, each counted on the unscoped feed.
  */
 export function vendorHistory(vendor: ResolvedVendor): BackendHistory {
   const history = backendHistory(vendor.api_type);

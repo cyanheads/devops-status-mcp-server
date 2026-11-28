@@ -6,6 +6,7 @@
 import { resetConfig } from '@cyanheads/mcp-ts-core/config';
 import { serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import {
+  createFetchMock,
   createMockContext,
   getEnrichment,
   type MockContextLogger,
@@ -23,6 +24,7 @@ import {
   getVendorRegistryService,
   initVendorRegistryService,
 } from '@/services/vendor-registry/vendor-registry-service.js';
+import { clearFetchCache } from '@/utils/cached-fetch.js';
 
 vi.mock('@/services/statuspage/statuspage-service.js', async (importOriginal) => {
   // The dispatch layer classifies a raw URL's failures with the real predicate.
@@ -1848,4 +1850,80 @@ describe('devopsWatchStack: unchecked vendors', () => {
       },
     });
   });
+});
+
+/**
+ * The caller's cancellation reaches the sweep (#105). The fan-out is devops_status_check's,
+ * whose tests table it; this case proves the wiring: a sweep aborted with its requests in
+ * flight rejects at once with the caller's reason, with no `error` row and no log.
+ */
+describe('devopsWatchStack: caller cancellation (#105)', () => {
+  const http = createFetchMock();
+
+  afterEach(() => {
+    http.restore();
+  });
+
+  it.each([
+    ['a plain Error', new Error('caller cancelled')],
+    // Every request rejects with this error class whether it failed or was cancelled.
+    [
+      'an McpError shaped like an upstream failure',
+      serviceUnavailable('The caller gave up on the sweep.', { reason: 'statuspage_unavailable' }),
+    ],
+  ])(
+    'aborts every request in flight and rejects at once with the caller’s reason, %s',
+    async (_label, reason) => {
+      const vendors = ['aws', 'gcp'];
+      const caller = new AbortController();
+      const abortedWith: unknown[] = [];
+      let requests = 0;
+      clearFetchCache();
+      http.reset();
+      http.route({
+        match: () => true,
+        respond: (request) => {
+          // The last request to go out aborts the caller, from inside the fake.
+          if (++requests === vendors.length) caller.abort(reason);
+          return new Promise<Response>((_resolve, reject) => {
+            request.signal.addEventListener(
+              'abort',
+              () => {
+                abortedWith.push(request.signal.reason);
+                reject(request.signal.reason);
+              },
+              { once: true },
+            );
+          });
+        },
+      });
+      http.install();
+      const ctx = createMockContext({
+        tenantId: 'cancelled',
+        errors: devopsWatchStack.errors,
+        signal: caller.signal,
+      });
+
+      const run = Promise.resolve(
+        devopsWatchStack.handler(
+          devopsWatchStack.input.parse({ vendors, stack_name: 'cancelled' }),
+          ctx,
+        ),
+      ).then(
+        () => 'resolved',
+        (err: unknown) => err,
+      );
+      // One macrotask turn: every microtask the abort queued has run, and no response or timer has.
+      const outcome = await Promise.race([
+        run,
+        new Promise((resolve) => setImmediate(() => resolve('still pending'))),
+      ]);
+
+      expect(outcome).toBe(reason);
+      expect(abortedWith).toHaveLength(vendors.length);
+      for (const aborted of abortedWith) expect(aborted).toBe(reason);
+      const logs = (ctx.log as MockContextLogger).calls;
+      expect(logs.find((l) => l.msg === 'Stack checked')).toBeUndefined();
+    },
+  );
 });

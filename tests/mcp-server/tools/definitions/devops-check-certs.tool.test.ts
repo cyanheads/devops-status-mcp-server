@@ -292,7 +292,7 @@ describe('devopsCheckCerts', () => {
     );
   });
 
-  it('describes the echo of an entry as the host it reads as, its port only when written, or masked (#107)', () => {
+  it('describes the echo of an entry as the host it reads as, its port only when written, or masked (#107, #111)', () => {
     const output = devopsCheckCerts.output.shape;
     const domains = devopsCheckCerts.input.shape.domains.description ?? '';
     const domain = output.results.element.shape.domain.description ?? '';
@@ -302,10 +302,11 @@ describe('devopsCheckCerts', () => {
       'come back uninspected in deferred_domains, each as the host it reads as, followed by the port when the entry wrote one',
     );
     expect(domain).toContain(
-      'the submitted string with any user name and password, query, and fragment each replaced by "***"',
+      'the submitted string with any user name and password (and any non-HTTP scheme prefix before "@"), query, and fragment masked as "***" (or "*** ***" when whitespace or a control character sat only in the query or fragment)',
     );
     expect(deferred).toContain('followed by the port when the entry wrote one');
-    expect(deferred).toContain('each replaced by "***"');
+    expect(deferred).toContain('masked as "***" (or "*** ***"');
+    expect(deferred).toContain('non-HTTP scheme prefix before "@"');
     expect(deferredItem).toContain(
       'the host it reads as, followed by the port when the entry wrote one',
     );
@@ -669,8 +670,7 @@ describe('devopsCheckCerts', () => {
 
   describe('input bounds (#69)', () => {
     type Entry =
-      | { kind: 'host'; host: string; port: number | null }
-      | { kind: 'invalid'; echo: string };
+      { kind: 'host'; host: string; port: number | null } | { kind: 'invalid'; echo: string };
     type Structured = { results: CertResult[]; deferred_domains: string[]; notice?: string };
 
     async function call(args: Record<string, unknown>) {
@@ -759,6 +759,82 @@ describe('devopsCheckCerts', () => {
         },
         { kind: 'host', host: 'example.com', port: null, echo: 'example.com' },
       ]);
+    });
+
+    it('keeps a deferred whitespace-in-query entry invalid on resend and masks non-HTTP prefixes before "@" (#111)', async () => {
+      type FullEntry =
+        | { kind: 'host'; host: string; port: number | null }
+        | { kind: 'invalid'; echo: string; error: string };
+      const { _mockCheckDomains } = (await import(
+        '@/services/cert/cert-service.js'
+      )) as unknown as { _mockCheckDomains: ReturnType<typeof vi.fn> };
+      _mockCheckDomains.mockReset();
+      _mockCheckDomains.mockImplementation(async (entries: FullEntry[]) =>
+        entries.map((e) =>
+          e.kind === 'host'
+            ? { ...VALID_CERT, domain: e.host }
+            : { ...ERROR_CERT, domain: e.echo, error: e.error },
+        ),
+      );
+
+      const first = await runToolContract(devopsCheckCerts, {
+        domains: [
+          'https://example.com/?q=a b',
+          'bob://s3cr@host.com',
+          ...names(8),
+          'https://example.com/?q=a b',
+          'bob://s3cr@host.com',
+        ],
+      });
+      expect(first.isError).toBeFalsy();
+      const firstStructured = first.structuredContent as Structured;
+      const firstText = contentText(first.content);
+
+      expect(firstStructured.results[0]!.domain).toBe('https://example.com/?*** ***');
+      expect(firstStructured.results[0]!.error).toContain(
+        '"https://example.com/?*** ***" contains whitespace or a control character in its query.',
+      );
+      expect(firstStructured.results[1]!.domain).toBe('***@host.com');
+      expect(firstStructured.results[1]!.error).toContain('"***@host.com" has a user name');
+      expect(firstStructured.deferred_domains).toEqual([
+        'https://example.com/?*** ***',
+        '***@host.com',
+      ]);
+      for (const surface of [JSON.stringify(firstStructured), firstText]) {
+        expect(surface).not.toMatch(/q=a|bob|s3cr/);
+      }
+
+      const firstLines = readLines(firstText);
+      expect(firstLines).toContain('❌ ⟨code_inline:https://example.com/?*** ***⟩:443 — error');
+      expect(firstLines).toContain(`⟨strong⟩Error:⟨/strong⟩ ${firstStructured.results[0]!.error}`);
+      expect(firstLines).toContain('❌ ⟨code_inline:***@host.com⟩:443 — error');
+      expect(firstLines).toContain(`⟨strong⟩Error:⟨/strong⟩ ${firstStructured.results[1]!.error}`);
+      expect(firstLines).toContain(
+        '⟨strong⟩Deferred domains (not inspected):⟨/strong⟩ ⟨code_inline:https://example.com/?*** ***⟩, ⟨code_inline:***@host.com⟩',
+      );
+
+      // Resending deferred_domains yields identical invalid entries — never host entries.
+      _mockCheckDomains.mockClear();
+      const resent = await runToolContract(devopsCheckCerts, {
+        domains: firstStructured.deferred_domains,
+      });
+      expect(resent.isError).toBeFalsy();
+      const [resentEntries] = _mockCheckDomains.mock.lastCall as [FullEntry[]];
+      expect(resentEntries).toEqual([
+        {
+          kind: 'invalid',
+          echo: 'https://example.com/?*** ***',
+          error: firstStructured.results[0]!.error,
+        },
+        {
+          kind: 'invalid',
+          echo: '***@host.com',
+          error: firstStructured.results[1]!.error,
+        },
+      ]);
+      const resentStructured = resent.structuredContent as Structured;
+      expect(resentStructured.results[0]).toEqual(firstStructured.results[0]);
+      expect(resentStructured.results[1]).toEqual(firstStructured.results[1]);
     });
 
     it('lets an entry with no single host within the first 10 take a slot as its own row', async () => {

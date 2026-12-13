@@ -32,12 +32,16 @@ const TLS_NAMES: HostRow[] = [
   ['example.com?token=abc', 'example.com', null, 'example.com'],
   ['example.com#access_token=xyz', 'example.com', null, 'example.com'],
   ['https://example.com/?q=a&b=c#f', 'example.com', null, 'example.com'],
+  ['https://example.com/?q=clean#frag', 'example.com', null, 'example.com'],
   ['https://example.com/?', 'example.com', null, 'example.com'],
+  ['https://example.com/#', 'example.com', null, 'example.com'],
+  ['https://example.com/?#', 'example.com', null, 'example.com'],
   // An "@" after the authority leaves the entry a host.
   ['example.com/a@b', 'example.com', null, 'example.com'],
   ['https://example.com/?e=a@b', 'example.com', null, 'example.com'],
   ['https://example.com/#x@y', 'example.com', null, 'example.com'],
   ['ftp://example.com/x', 'example.com', null, 'example.com'],
+  ['ftp://example.com/?q=clean', 'example.com', null, 'example.com'],
   ['github.com:443', 'github.com', 443, 'github.com:443'],
   ['github.com:8443', 'github.com', 8443, 'github.com:8443'],
   ['HTTP://GitHub.com:443/', 'github.com', 443, 'github.com:443'],
@@ -115,14 +119,19 @@ describe('normalizeDomainInput', () => {
       },
     );
 
-    it.each(['1.1.1.1', '2606:4700:4700::1111', '[::1]:443', 'https://10.0.0.1/'])(
-      'rejects IP literal %j on dns, naming why',
-      (raw) => {
-        const entry = normalizeDomainInput(raw, 'dns');
-        expect(entry).toMatchObject({ kind: 'invalid', echo: raw });
-        expect(entry.kind === 'invalid' && entry.error).toContain('is an IP address');
-      },
-    );
+    it.each([
+      ['1.1.1.1', '1.1.1.1'],
+      ['2606:4700:4700::1111', '2606:4700:4700::1111'],
+      ['[::1]:443', '[::1]:443'],
+      ['https://10.0.0.1/', 'https://10.0.0.1/'],
+      ['https://1.1.1.1:8443/?q=a b', 'https://1.1.1.1:8443/?***'],
+      ['https://[2606:4700:4700::1111]:853/?q=a b', 'https://[2606:4700:4700::1111]:853/?***'],
+    ])('rejects IP literal %j on dns, echoed %j, naming why', (raw, echo) => {
+      const entry = normalizeDomainInput(raw, 'dns');
+      expect(entry).toMatchObject({ kind: 'invalid', echo });
+      expect(entry.kind === 'invalid' && entry.error).toContain('is an IP address');
+      expect(normalizeDomainInput(echo, 'dns')).toEqual(entry);
+    });
   });
 
   /**
@@ -194,6 +203,10 @@ describe('normalizeDomainInput', () => {
   describe('the echo of an invalid entry', () => {
     it.each([
       ['https://user:secret@example.com/?t=1', 'https://***@example.com/?***', 'user name'],
+      ['HTTP://user:secret@example.com/?t=1', 'HTTP://***@example.com/?***', 'user name'],
+      ['http://@example.com/', 'http://@example.com/', 'user name'],
+      ['https://user pass@example.com/', 'https://***@example.com/', 'user name'],
+      ['https://user:pass\t@example.com/', 'https://***@example.com/', 'user name'],
       [
         'https://user:pw@example.com/#access_token=xyz',
         'https://***@example.com/#***',
@@ -223,6 +236,8 @@ describe('normalizeDomainInput', () => {
       ['-bad.com/user:secret@x?t=1', '***@x?***', 'user name'],
       // A problem that sat only in a masked part gives way to one the echo still shows.
       ['-bad.com?q=a b', '-bad.com?***', 'label'],
+      ['https://-bad.com/?q=a b', 'https://-bad.com/?***', 'label'],
+      ['https://?q=a b', 'https://?***', 'names no host'],
     ])('echoes %j as %j (%s)', (raw, echo, reason) => {
       for (const target of ['dns', 'tls'] as const) {
         const entry = normalizeDomainInput(raw, target);
@@ -236,15 +251,142 @@ describe('normalizeDomainInput', () => {
       }
     });
 
-    it('lets whitespace that sat only in the query go with the query, so the echo reads as a host', () => {
-      const entry = normalizeDomainInput('https://example.com/?q=a b', 'tls');
-      expect(entry).toMatchObject({ kind: 'invalid', echo: 'https://example.com/?***' });
-      expect(entry.kind === 'invalid' && entry.error).toContain('whitespace');
-      expect(reading(normalizeDomainInput('https://example.com/?***', 'tls'))).toEqual({
-        host: 'example.com',
-        port: null,
-      });
-    });
+    /**
+     * When plain `***` masking would turn an invalid entry into a valid host — whitespace or a
+     * control character sat only in the query or fragment — each affected part becomes `*** ***`
+     * while clean or empty siblings stay unchanged, and `error` names the affected part(s) so
+     * resending the echo produces the exact same invalid entry (#111).
+     */
+    it.each([
+      [
+        'https://example.com/?q=a b',
+        'https://example.com/?*** ***',
+        'contains whitespace or a control character in its query',
+      ],
+      [
+        'https://example.com/?q=a\tb',
+        'https://example.com/?*** ***',
+        'contains whitespace or a control character in its query',
+      ],
+      [
+        'https://example.com/?q=a\nb',
+        'https://example.com/?*** ***',
+        'contains whitespace or a control character in its query',
+      ],
+      [
+        'https://example.com/?q=a\x00b',
+        'https://example.com/?*** ***',
+        'contains whitespace or a control character in its query',
+      ],
+      [
+        'https://example.com/?q=a\x7fb',
+        'https://example.com/?*** ***',
+        'contains whitespace or a control character in its query',
+      ],
+      [
+        'https://example.com/?\x00',
+        'https://example.com/?*** ***',
+        'contains whitespace or a control character in its query',
+      ],
+      [
+        '  https://example.com/?q=a b  ',
+        '  https://example.com/?*** ***  ',
+        'contains whitespace or a control character in its query',
+      ],
+      [
+        'example.com?q=a b',
+        'example.com?*** ***',
+        'contains whitespace or a control character in its query',
+      ],
+      [
+        'ftp://example.com/?q=a b',
+        'ftp://example.com/?*** ***',
+        'contains whitespace or a control character in its query',
+      ],
+      [
+        'https://example.com/#frag with space',
+        'https://example.com/#*** ***',
+        'contains whitespace or a control character in its fragment',
+      ],
+      [
+        'https://example.com/#a\x07b',
+        'https://example.com/#*** ***',
+        'contains whitespace or a control character in its fragment',
+      ],
+      [
+        'https://example.com/#a?b c',
+        'https://example.com/#*** ***',
+        'contains whitespace or a control character in its fragment',
+      ],
+      [
+        'example.com#a b',
+        'example.com#*** ***',
+        'contains whitespace or a control character in its fragment',
+      ],
+      [
+        'https://example.com/?q=a b#c d',
+        'https://example.com/?*** ***#*** ***',
+        'contains whitespace or a control character in its query and fragment',
+      ],
+      [
+        'https://example.com/?a\tb#c\x00d',
+        'https://example.com/?*** ***#*** ***',
+        'contains whitespace or a control character in its query and fragment',
+      ],
+      [
+        'https://example.com/?a b#clean',
+        'https://example.com/?*** ***#***',
+        'contains whitespace or a control character in its query',
+      ],
+      [
+        'https://example.com/?clean#a b',
+        'https://example.com/?***#*** ***',
+        'contains whitespace or a control character in its fragment',
+      ],
+      [
+        'https://example.com/?#a b',
+        'https://example.com/?#*** ***',
+        'contains whitespace or a control character in its fragment',
+      ],
+      [
+        'https://example.com/?a b#',
+        'https://example.com/?*** ***#',
+        'contains whitespace or a control character in its query',
+      ],
+      [
+        'https://example.com/? #clean',
+        'https://example.com/?*** ***#***',
+        'contains whitespace or a control character in its query',
+      ],
+    ])(
+      'keeps masked-only whitespace/control fault visible for %j as %j (#111)',
+      (raw, echo, reason) => {
+        for (const target of ['dns', 'tls'] as const) {
+          const entry = normalizeDomainInput(raw, target);
+          expect(entry).toMatchObject({ kind: 'invalid', echo });
+          if (entry.kind !== 'invalid') continue;
+          expect(entry.error.startsWith(`${JSON.stringify(echo)} ${reason}.`)).toBe(true);
+          expect(entry.error).not.toMatch(/q=a|with space|clean/);
+          // Resent, the echo produces the exact same invalid entry and never becomes a host.
+          expect(normalizeDomainInput(echo, target)).toEqual(entry);
+        }
+      },
+    );
+
+    it.each([
+      ['https://1.1.1.1:8443/?q=a b', 'https://1.1.1.1:8443/?*** ***'],
+      ['https://[2606:4700:4700::1111]:853/?q=a b', 'https://[2606:4700:4700::1111]:853/?*** ***'],
+    ])(
+      'keeps masked-only query fault visible on tls for IP literal %j as %j (#111)',
+      (raw, echo) => {
+        const entry = normalizeDomainInput(raw, 'tls');
+        expect(entry).toMatchObject({ kind: 'invalid', echo });
+        expect(entry.kind === 'invalid' && entry.error).toContain(
+          'contains whitespace or a control character in its query.',
+        );
+        expect(normalizeDomainInput(echo, 'tls')).toEqual(entry);
+      },
+    );
   });
 
   /**
@@ -280,6 +422,12 @@ describe('normalizeDomainInput', () => {
       // An "@" only in the query or the fragment of an entry that is invalid anyway.
       ['https://bad_-.com-/?admin=s3cr@3t', 'https://***@***', 'user name'],
       ['-bad.com#admin=s3cr@3t', '***@***', 'user name'],
+      // Non-HTTP `<name>://` before "@": only http:// and https:// stay outside the mask (#111).
+      ['bob://s3cr@host.com', '***@host.com', 'user name'],
+      ['bob://@host.com', '***@host.com', 'user name'],
+      ['bob:///s3cr@host.com', '***@host.com', 'user name'],
+      ['ftp://alice:s3cr@example.com/', '***@example.com/', 'user name'],
+      ['ldaps://alice:s3cr@ldap.example.com:636', '***@ldap.example.com:636', 'user name'],
     ])('echoes %j as %j (%s)', (raw, echo, reason) => {
       for (const target of ['dns', 'tls'] as const) {
         const entry = normalizeDomainInput(raw, target);
@@ -287,7 +435,7 @@ describe('normalizeDomainInput', () => {
         if (entry.kind !== 'invalid') continue;
         expect(entry.error.startsWith(`${JSON.stringify(echo)} `)).toBe(true);
         expect(entry.error).toContain(reason);
-        expect(entry.error).not.toMatch(/admin|s3cr|3t/);
+        expect(entry.error).not.toMatch(/admin|s3cr|3t|bob|alice|ftp:|ldaps:/);
         // Resent, the echo is the same invalid entry, so its reason stays true of it.
         expect(normalizeDomainInput(echo, target)).toEqual(entry);
       }
@@ -357,6 +505,19 @@ describe('normalizeDomainInput', () => {
       ['leading whitespace', (n) => `${repeat(' ', n)}a`],
       ['one long line ending in a break', (n) => `${repeat('§1 x', n)}\ny`],
       ['line breaks throughout', (n) => repeat('  \r\n', n)],
+      [
+        'a long query holding trailing whitespace',
+        (n) => `https://example.com/?${repeat('a', n)} b`,
+      ],
+      [
+        'a long fragment holding trailing control char',
+        (n) => `https://example.com/#${repeat('a', n)}\x07b`,
+      ],
+      [
+        'a long query and fragment each holding whitespace',
+        (n) => `https://example.com/?${repeat('a', n / 2)} b#${repeat('c', n / 2)} d`,
+      ],
+      ['a long non-HTTP scheme before "@"', (n) => `${repeat('a', n)}://s3cr@host.com`],
     ])(
       'reads %s in time linear in its length',
       (_label, build) => {

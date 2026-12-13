@@ -266,7 +266,7 @@ describe('devopsCheckDns', () => {
     expect(domains).toContain('gets its own result with "error" set and is never queried');
   });
 
-  it('describes the echo of an entry as the name it reads as, or masked (#107)', () => {
+  it('describes the echo of an entry as the name it reads as, or masked (#107, #111)', () => {
     const output = devopsCheckDns.output.shape;
     const domain = output.results.element.shape.domain.description ?? '';
     const deferred = output.deferred_domains.description ?? '';
@@ -274,10 +274,11 @@ describe('devopsCheckDns', () => {
       'come back unqueried in deferred_domains, each as the name it reads as',
     );
     expect(domain).toContain(
-      'the submitted string with any user name and password, query, and fragment each replaced by "***"',
+      'the submitted string with any user name and password (and any non-HTTP scheme prefix before "@"), query, and fragment masked as "***" (or "*** ***" when whitespace or a control character sat only in the query or fragment)',
     );
     expect(deferred).toContain('Each comes back as the name it reads as');
-    expect(deferred).toContain('each replaced by "***"');
+    expect(deferred).toContain('masked as "***" (or "*** ***"');
+    expect(deferred).toContain('non-HTTP scheme prefix before "@"');
     for (const text of [domain, deferred, devopsCheckDns.input.shape.domains.description ?? '']) {
       expect(text).not.toMatch(/verbatim|exactly as sent|as given/);
     }
@@ -633,6 +634,81 @@ describe('devopsCheckDns', () => {
       }
     });
 
+    it('keeps a deferred whitespace-in-query entry invalid on resend and masks non-HTTP prefixes before "@" (#111)', async () => {
+      type FullEntry =
+        { kind: 'host'; host: string } | { kind: 'invalid'; echo: string; error: string };
+      const { _mockCheckDomains } = (await import('@/services/dns/dns-service.js')) as unknown as {
+        _mockCheckDomains: ReturnType<typeof vi.fn>;
+      };
+      _mockCheckDomains.mockReset();
+      _mockCheckDomains.mockImplementation(async (entries: FullEntry[]) =>
+        entries.map((e) =>
+          e.kind === 'host'
+            ? { ...CLEAN_DNS_RESULT, domain: e.host }
+            : { ...REJECTED_DNS_RESULT, domain: e.echo, error: e.error },
+        ),
+      );
+
+      const first = await runToolContract(devopsCheckDns, {
+        domains: [
+          'https://example.com/?q=a b',
+          'bob://s3cr@host.com',
+          ...names(8),
+          'https://example.com/?q=a b',
+          'bob://s3cr@host.com',
+        ],
+      });
+      expect(first.isError).toBeFalsy();
+      const firstStructured = first.structuredContent as Structured;
+      const firstText = contentText(first.content);
+
+      expect(firstStructured.results[0]!.domain).toBe('https://example.com/?*** ***');
+      expect(firstStructured.results[0]!.error).toContain(
+        '"https://example.com/?*** ***" contains whitespace or a control character in its query.',
+      );
+      expect(firstStructured.results[1]!.domain).toBe('***@host.com');
+      expect(firstStructured.results[1]!.error).toContain('"***@host.com" has a user name');
+      expect(firstStructured.deferred_domains).toEqual([
+        'https://example.com/?*** ***',
+        '***@host.com',
+      ]);
+      for (const surface of [JSON.stringify(firstStructured), firstText]) {
+        expect(surface).not.toMatch(/q=a|bob|s3cr/);
+      }
+
+      const firstLines = readLines(firstText);
+      expect(firstLines).toContain('❌ ⟨code_inline:https://example.com/?*** ***⟩');
+      expect(firstLines).toContain(`⟨strong⟩Error:⟨/strong⟩ ${firstStructured.results[0]!.error}`);
+      expect(firstLines).toContain('❌ ⟨code_inline:***@host.com⟩');
+      expect(firstLines).toContain(`⟨strong⟩Error:⟨/strong⟩ ${firstStructured.results[1]!.error}`);
+      expect(firstLines).toContain(
+        '⟨strong⟩Deferred domains (not queried):⟨/strong⟩ ⟨code_inline:https://example.com/?*** ***⟩, ⟨code_inline:***@host.com⟩',
+      );
+
+      // Resending deferred_domains yields identical invalid entries — never host entries.
+      _mockCheckDomains.mockClear();
+      const resent = await runToolContract(devopsCheckDns, {
+        domains: firstStructured.deferred_domains,
+      });
+      expect(resent.isError).toBeFalsy();
+      const [resentEntries] = _mockCheckDomains.mock.lastCall as [FullEntry[]];
+      expect(resentEntries).toEqual([
+        {
+          kind: 'invalid',
+          echo: 'https://example.com/?*** ***',
+          error: firstStructured.results[0]!.error,
+        },
+        {
+          kind: 'invalid',
+          echo: '***@host.com',
+          error: firstStructured.results[1]!.error,
+        },
+      ]);
+      const resentStructured = resent.structuredContent as Structured;
+      expect(resentStructured.results[0]).toEqual(firstStructured.results[0]);
+      expect(resentStructured.results[1]).toEqual(firstStructured.results[1]);
+    });
+
     it('lets an invalid entry within the first 10 take a slot as its own row', async () => {
       const domains = ['1.1.1.1', ...names(9), 'd10.example.com'];
       const { structured, entries } = await call({ domains });
@@ -927,8 +1003,7 @@ describe('devopsCheckDns', () => {
 
     it("reads the caller's own entries back as echoed: heading, error, and deferred lists", async () => {
       type Entry =
-        | { kind: 'host'; host: string }
-        | { kind: 'invalid'; echo: string; error: string };
+        { kind: 'host'; host: string } | { kind: 'invalid'; echo: string; error: string };
       const { _mockCheckDomains } = (await import('@/services/dns/dns-service.js')) as unknown as {
         _mockCheckDomains: ReturnType<typeof vi.fn>;
       };

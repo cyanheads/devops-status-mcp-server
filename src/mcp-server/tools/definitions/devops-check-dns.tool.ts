@@ -134,7 +134,7 @@ export const devopsCheckDns = tool('devops_check_dns', {
             domain: z
               .string()
               .describe(
-                'The domain name that was queried, as read from the submitted entry (lowercase, ASCII, no scheme, port, or path). For an entry that is not a domain name, the submitted string with any user name and password, query, and fragment each replaced by "***".',
+                'The domain name that was queried, as read from the submitted entry (lowercase, ASCII, no scheme, port, or path). For an entry that is not a domain name, the submitted string with any user name and password (and any non-HTTP scheme prefix before "@"), query, and fragment masked as "***" (or "*** ***" when whitespace or a control character sat only in the query or fragment).',
               ),
             records: z
               .record(z.string(), z.array(z.string()))
@@ -243,7 +243,7 @@ export const devopsCheckDns = tool('devops_check_dns', {
           ),
       )
       .describe(
-        'Domain entries past the first 10, not queried on this call, in input order. Each comes back as the name it reads as (lowercase, ASCII, no scheme, port, or path), or, for an entry that is not a domain name, as the submitted string with any user name and password, query, and fragment each replaced by "***". Resend them in another call. Empty when every entry was queried.',
+        'Domain entries past the first 10, not queried on this call, in input order. Each comes back as the name it reads as (lowercase, ASCII, no scheme, port, or path), or, for an entry that is not a domain name, as the submitted string with any user name and password (and any non-HTTP scheme prefix before "@"), query, and fragment masked as "***" (or "*** ***" when whitespace or a control character sat only in the query or fragment). Resend them in another call. Empty when every entry was queried.',
       ),
     deferred_resolvers: z
       .array(z.string().describe('A submitted resolver entry, exactly as sent.'))

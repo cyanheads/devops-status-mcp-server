@@ -70,7 +70,7 @@ export const devopsCheckCerts = tool('devops_check_certs', {
             domain: z
               .string()
               .describe(
-                'The host that was inspected, as read from the submitted entry (lowercase, ASCII, no scheme, port, or path; an IPv6 address without brackets). For an entry with no single host, the submitted string with any user name and password, query, and fragment each replaced by "***".',
+                'The host that was inspected, as read from the submitted entry (lowercase, ASCII, no scheme, port, or path; an IPv6 address without brackets). For an entry with no single host, the submitted string with any user name and password (and any non-HTTP scheme prefix before "@"), query, and fragment masked as "***" (or "*** ***" when whitespace or a control character sat only in the query or fragment).',
               ),
             port: z
               .number()
@@ -160,7 +160,7 @@ export const devopsCheckCerts = tool('devops_check_certs', {
           ),
       )
       .describe(
-        'Host entries past the first 10, not inspected on this call, in input order. Each comes back as the host it reads as (lowercase, ASCII, no scheme or path), followed by the port when the entry wrote one ("example.com:8443", "[2606:4700:4700::1111]:853"), so a resent entry keeps its port; or, for an entry with no single host, as the submitted string with any user name and password, query, and fragment each replaced by "***". Resend them in another call. Empty when every entry was inspected.',
+        'Host entries past the first 10, not inspected on this call, in input order. Each comes back as the host it reads as (lowercase, ASCII, no scheme or path), followed by the port when the entry wrote one ("example.com:8443", "[2606:4700:4700::1111]:853"), so a resent entry keeps its port; or, for an entry with no single host, as the submitted string with any user name and password (and any non-HTTP scheme prefix before "@"), query, and fragment masked as "***" (or "*** ***" when whitespace or a control character sat only in the query or fragment). Resend them in another call. Empty when every entry was inspected.',
       ),
   }),
 

@@ -28,8 +28,10 @@ export interface DomainHost {
 export interface InvalidDomain {
   /**
    * The entry as it is echoed (its row's `domain`, a deferred entry, the quote in `error`): the
-   * submitted string with its user name and password, query, and fragment each replaced by
-   * `***`. The error's reason is true of this echo, so it describes the string it quotes.
+   * submitted string with its user name and password (and any non-HTTP scheme prefix before `@`),
+   * query, and fragment masked as `***` (or `*** ***` when whitespace or a control character sat
+   * only in the query or fragment). The error's reason is true of this echo, so it describes the
+   * string it quotes and resending it produces this same invalid entry.
    */
   echo: string;
   error: string;
@@ -52,6 +54,7 @@ const MAX_AUTHORITY_LENGTH = 1024;
 const MAX_NAME_LENGTH = 253;
 const LABEL_CHARS = /^[a-z0-9_-]{1,63}$/;
 const SCHEME = /^[a-z][a-z0-9+.-]*$/i;
+const HTTP_SCHEME_PREFIX = /^https?:\/\//i;
 
 /** True when the text holds whitespace or an ASCII control character anywhere. */
 function hasWhitespaceOrControl(text: string): boolean {
@@ -69,6 +72,12 @@ function schemePrefixLength(text: string): number {
   return schemeEnd > 0 && SCHEME.test(text.slice(0, schemeEnd)) ? schemeEnd + 3 : 0;
 }
 
+/** Length of the `http://` or `https://` prefix a trimmed entry starts with, or 0 otherwise. */
+function httpSchemePrefixLength(text: string): number {
+  const match = HTTP_SCHEME_PREFIX.exec(text);
+  return match ? match[0].length : 0;
+}
+
 /**
  * The authority of `rest` (an entry with its scheme removed): everything before the path,
  * query, or fragment, ended where the URL parser ends it for http and https.
@@ -82,6 +91,15 @@ function authorityOf(rest: string): string {
 }
 
 const MASK = '***';
+const FAULT_MASK = '*** ***';
+
+/** Trim `raw` while preserving its leading and trailing whitespace slices. */
+function splitOuterWhitespace(raw: string): { lead: string; text: string; trail: string } {
+  const text = raw.trim();
+  const lead = raw.slice(0, raw.length - raw.trimStart().length);
+  const trail = raw.slice(lead.length + text.length);
+  return { lead, text, trail };
+}
 
 /** `text` with its query and fragment each replaced by `***` when not empty. */
 function maskQueryAndFragment(text: string): string {
@@ -97,21 +115,69 @@ function maskQueryAndFragment(text: string): string {
 }
 
 /**
+ * Re-mask an entry whose only fault sat in its query or fragment: any non-empty query or
+ * fragment holding whitespace or a control character becomes `*** ***` so the fault stays
+ * visible and resending the echo stays invalid, while a clean sibling stays `***` and an empty
+ * part stays empty.
+ */
+function maskQueryAndFragmentWithFault(raw: string): { echo: string; reason: string } {
+  const { lead, text, trail } = splitOuterWhitespace(raw);
+  const end = text.search(/[?#]/);
+  if (end === -1) {
+    return { echo: raw, reason: 'contains whitespace or a control character' };
+  }
+  const hash = text.indexOf('#', end);
+  const parts = [text.slice(0, end)];
+  let queryFault = false;
+  let fragmentFault = false;
+
+  if (text.charAt(end) === '?') {
+    const queryEnd = hash === -1 ? text.length : hash;
+    if (end + 1 < queryEnd) {
+      queryFault = hasWhitespaceOrControl(text.slice(end + 1, queryEnd));
+      parts.push(`?${queryFault ? FAULT_MASK : MASK}`);
+    } else {
+      parts.push('?');
+    }
+  }
+  if (hash !== -1) {
+    if (hash + 1 < text.length) {
+      fragmentFault = hasWhitespaceOrControl(text.slice(hash + 1));
+      parts.push(`#${fragmentFault ? FAULT_MASK : MASK}`);
+    } else {
+      parts.push('#');
+    }
+  }
+
+  const location =
+    queryFault && fragmentFault
+      ? ' in its query and fragment'
+      : queryFault
+        ? ' in its query'
+        : fragmentFault
+          ? ' in its fragment'
+          : '';
+  return {
+    echo: `${lead}${parts.join('')}${trail}`,
+    reason: `contains whitespace or a control character${location}`,
+  };
+}
+
+/**
  * `raw` with its user name and password, query, and fragment each replaced by `***` when not
- * empty; surrounding whitespace, scheme, host, port, and path are kept. The user name and
- * password run from the start of the authority (after any `scheme://` and leading `/` or `\`)
- * through the last `@` anywhere in the entry, wherever the URL grammar would place that `@`.
- * When a `?` or `#` comes before that `@`, what follows it is query or fragment and is masked
- * whole.
+ * empty; surrounding whitespace, `http://`/`https://` scheme, host, port, and path are kept.
+ * Before `@`, only `http://` and `https://` (plus any leading `/` or `\`) stay outside the mask
+ * so a `<user>://<pass>@host` credential cannot leak `<user>` as a scheme. The masked userinfo
+ * runs through the last `@` anywhere in the entry, wherever the URL grammar would place that
+ * `@`. When a `?` or `#` comes before that `@`, what follows it is query or fragment and is
+ * masked whole.
  */
 function maskEntry(raw: string): string {
-  const text = raw.trim();
-  const lead = raw.slice(0, raw.length - raw.trimStart().length);
-  const trail = raw.slice(lead.length + text.length);
+  const { lead, text, trail } = splitOuterWhitespace(raw);
   const at = text.lastIndexOf('@');
   if (at === -1) return `${lead}${maskQueryAndFragment(text)}${trail}`;
 
-  let authorityStart = schemePrefixLength(text);
+  let authorityStart = httpSchemePrefixLength(text);
   while (text.charAt(authorityStart) === '/' || text.charAt(authorityStart) === '\\') {
     authorityStart++;
   }
@@ -163,15 +229,20 @@ type Reading = DomainHost | { kind: 'invalid'; reason: string };
 export function normalizeDomainInput(raw: string, target: DomainTarget): DomainEntry {
   const entry = read(raw, target);
   if (entry.kind === 'host') return entry;
-  const echo = maskEntry(raw);
+  const masked = maskEntry(raw);
   /**
    * The error quotes the masked entry, so its reason is read from that quote whenever the quote
    * is itself invalid: a problem that sat only in a masked part is not claimed of the quote, and
-   * the quote resent reads as this same entry. A quote that reads as a host (whitespace only in
-   * the query) keeps the entry's own reason.
+   * the quote resent reads as this same entry. When plain masking would hide a whitespace or
+   * control-character fault that sat only in the query or fragment — turning an invalid entry
+   * into a valid host — re-mask each affected part as `*** ***` so the fault stays visible and
+   * resending the echo produces this same invalid entry.
    */
-  const quoted = echo === raw ? entry : read(echo, target);
-  const reason = quoted.kind === 'invalid' ? quoted.reason : entry.reason;
+  const quoted = masked === raw ? entry : read(masked, target);
+  const { echo, reason } =
+    quoted.kind === 'invalid'
+      ? { echo: masked, reason: quoted.reason }
+      : maskQueryAndFragmentWithFault(raw);
   return {
     kind: 'invalid',
     echo,

@@ -69,6 +69,7 @@ await createApp({
   skills: 'skills',
   instructions,
   cacheHints,
+  usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
 
   setup() {
     // Services read config lazily per request; parse it here so an invalid value

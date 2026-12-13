@@ -1,6 +1,6 @@
 # devops-status-mcp-server - Directory Structure
 
-Generated on: 2026-11-28 03:46:40
+Generated on: 2026-12-13 18:10:17
 
 ```text
 devops-status-mcp-server/
@@ -340,6 +340,7 @@ devops-status-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 

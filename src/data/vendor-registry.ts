@@ -4,14 +4,7 @@
  */
 
 export type VendorCategory =
-  | 'cloud'
-  | 'cdn-edge'
-  | 'dev-platform'
-  | 'data'
-  | 'comms'
-  | 'auth'
-  | 'monitoring'
-  | 'ai';
+  'cloud' | 'cdn-edge' | 'dev-platform' | 'data' | 'comms' | 'auth' | 'monitoring' | 'ai';
 
 /** Status backend the vendor's page runs on — selects the adapter in src/services/status-adapters/. */
 export type VendorApiType =

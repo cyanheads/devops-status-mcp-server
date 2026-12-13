@@ -307,7 +307,7 @@ export const devopsSuggestAction = tool('devops_suggest_action', {
       .string()
       .min(1)
       .describe(
-        'Vendor slug, display name, or raw status page URL (e.g., "cloudflare", "Amazon Web Services"). Used to tailor category-specific guidance (CDN outage vs. CI/CD outage vs. auth provider outage). A name that matches no registry vendor gets a devops_list_vendors search as its first follow-up instead of an incidents call.',
+        'Vendor slug, display name, spaced spelling, or raw status page URL (e.g., "cloudflare", "Amazon Web Services", "Cloud Flare"). Used to tailor category-specific guidance (CDN outage vs. CI/CD outage vs. auth provider outage). A name that matches no registry vendor gets a devops_list_vendors search as its first follow-up instead of an incidents call.',
       ),
     incident_summary: z
       .string()
@@ -440,8 +440,8 @@ export const devopsSuggestAction = tool('devops_suggest_action', {
       args: Record<string, unknown>;
     }> = [];
 
-    // devops_get_incidents accepts only a registry slug or a raw URL. Anything else would
-    // fail there, so it gets a registry search that surfaces the slug instead.
+    // Only a registry vendor or raw URL resolves in devops_get_incidents; pass the
+    // canonical slug when matched, or route an unrecognized input to devops_list_vendors.
     const vendor = input.vendor.trim();
     if (entry || target) {
       suggestions.push({

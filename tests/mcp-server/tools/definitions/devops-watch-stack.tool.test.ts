@@ -1066,8 +1066,9 @@ describe('devopsWatchStack', () => {
       );
 
       expect(reused.stack_persisted).toBe(false);
-      // The saved entry is the caller's "GitHub"; the suggestion still carries the slug.
-      expect(reused.vendors[0]!.vendor).toBe('GitHub');
+      // Saving canonicalizes registry entries to their slug (#112), so reusing replays "github".
+      expect(reused.vendors[0]!.vendor).toBe('github');
+      expect(reused.vendors[0]!.slug).toBe('github');
       expect(
         (reused as { nextToolSuggestions: Suggestion[] }).nextToolSuggestions.map((s) => s.args),
       ).toEqual(EXPECTED_ARGS);
@@ -1926,4 +1927,109 @@ describe('devopsWatchStack: caller cancellation (#105)', () => {
       expect(logs.find((l) => l.msg === 'Stack checked')).toBeUndefined();
     },
   );
+});
+
+describe('display-name resolution, canonical slug persistence, and slug output (#112)', () => {
+  const http = createFetchMock();
+
+  beforeEach(async () => {
+    clearFetchCache();
+    http.reset();
+    http.install();
+    const { _mockFetchSummary } = (await import(
+      '@/services/statuspage/statuspage-service.js'
+    )) as unknown as { _mockFetchSummary: ReturnType<typeof vi.fn> };
+    _mockFetchSummary.mockReset();
+    _mockFetchSummary.mockImplementation(async (baseUrl: string) => ({
+      data: {
+        ...OPERATIONAL_SUMMARY,
+        page: {
+          ...OPERATIONAL_SUMMARY.page,
+          name: baseUrl.includes('cloudflare') ? 'Cloudflare' : 'Custom Page',
+          url: baseUrl,
+        },
+      },
+      cached: false,
+    }));
+    const { assertSafeUrl } = await import('@/utils/ssrf-guard.js');
+    vi.mocked(assertSafeUrl).mockResolvedValue(undefined);
+    http.route({
+      match: 'https://health.aws.amazon.com/public/currentevents',
+      respond: () => new Response(Buffer.from('[]', 'utf16le')),
+    });
+  });
+
+  afterEach(() => {
+    http.restore();
+  });
+
+  it('resolves display names and spaced spellings, persists canonical slugs 1-to-1, and reuses canonical slugs', async () => {
+    const ctx = createMockContext({ tenantId: 'canonical-save', errors: devopsWatchStack.errors });
+    const first = await devopsWatchStack.handler(
+      devopsWatchStack.input.parse({
+        vendors: [
+          'Amazon Web Services',
+          'Cloud Flare',
+          'aws',
+          'https://status.example.test/?token=secret#frag',
+        ],
+        stack_name: 'core',
+      }),
+      ctx,
+    );
+
+    const parsedFirst = devopsWatchStack.output.parse(first);
+    expect(parsedFirst.stack_persisted).toBe(true);
+    expect(parsedFirst.vendors.map((v) => ({ vendor: v.vendor, slug: v.slug }))).toEqual([
+      { vendor: 'Amazon Web Services', slug: 'aws' },
+      { vendor: 'Cloud Flare', slug: 'cloudflare' },
+      { vendor: 'aws', slug: 'aws' },
+      { vendor: 'https://status.example.test/', slug: null },
+    ]);
+
+    const firstText = (devopsWatchStack.format!(parsedFirst)[0] as { text: string }).text;
+    expect(firstText).toContain('### ✅ Amazon Web Services (Amazon Web Services → aws)');
+    expect(firstText).toContain('### ✅ Cloudflare (Cloud Flare → cloudflare)');
+    expect(firstText).toContain('### ✅ Amazon Web Services (aws)');
+    expect(firstText).toContain('### ✅ Custom Page (https://status.example.test/)');
+
+    // Stored stack preserves 1-to-1 order (no silent dedupe) with canonical slugs and sanitized URL.
+    expect(await ctx.state.get<string[]>('stack/core')).toEqual([
+      'aws',
+      'cloudflare',
+      'aws',
+      'https://status.example.test/',
+    ]);
+
+    const reused = await devopsWatchStack.handler(
+      devopsWatchStack.input.parse({ stack_name: 'core' }),
+      ctx,
+    );
+    const parsedReused = devopsWatchStack.output.parse(reused);
+    expect(parsedReused.stack_persisted).toBe(false);
+    expect(parsedReused.vendors.map((v) => ({ vendor: v.vendor, slug: v.slug }))).toEqual([
+      { vendor: 'aws', slug: 'aws' },
+      { vendor: 'cloudflare', slug: 'cloudflare' },
+      { vendor: 'aws', slug: 'aws' },
+      { vendor: 'https://status.example.test/', slug: null },
+    ]);
+  });
+
+  it.each([
+    ['cloud', 't1'],
+    ['Sendinblue', 't2'],
+    ['---', 't3'],
+    ['   ', 't4'],
+    ['github\n---', 't5'],
+    ['aws日本語', 't6'],
+  ])('rejects %j with vendor_not_found and saves nothing', async (bad, tenantId) => {
+    const ctx = createMockContext({ tenantId, errors: devopsWatchStack.errors });
+    await expect(
+      devopsWatchStack.handler(
+        devopsWatchStack.input.parse({ vendors: [bad], stack_name: 'bad' }),
+        ctx,
+      ),
+    ).rejects.toMatchObject({ data: { reason: 'vendor_not_found' } });
+    expect(await ctx.state.get('stack/bad')).toBeNull();
+  });
 });

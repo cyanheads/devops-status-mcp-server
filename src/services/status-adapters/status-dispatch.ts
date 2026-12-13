@@ -77,6 +77,26 @@ type Fetched<T> = Promise<{ data: T; cached: boolean }>;
  */
 type FetchOptions = { signal?: AbortSignal };
 
+/**
+ * Options for secondary Statuspage reads that can reuse the primary read's resolved
+ * component-scope ids instead of reading summary.json a second time.
+ */
+type ScopedFetchOptions = FetchOptions & { scopeIds?: ReadonlySet<string> | undefined };
+
+type ScopedIncidents = {
+  data: StatuspageIncidentsResponse;
+  cached: boolean;
+  upstreamIncidents: StatuspageIncident[];
+  scopeIds?: ReadonlySet<string>;
+};
+
+type ScopedMaintenances = {
+  data: StatuspageScheduledMaintenancesResponse;
+  cached: boolean;
+  upstreamMaintenances: StatuspageIncident[];
+  scopeIds?: ReadonlySet<string>;
+};
+
 /** What a raw-URL caller is told to pass when its host names no registry entry. */
 const STATUSPAGE_NOT_FOUND_RECOVERY =
   "Pass the vendor's registry slug (devops_list_vendors lists them) or the base URL of a page hosted on Atlassian Statuspage.";
@@ -301,6 +321,66 @@ export async function fetchVendorSummary(
   return { data: scopeSummary(data, prefix, vendor.name), cached };
 }
 
+function assertStatuspageVendor(vendor: ResolvedVendor, caller: string): void {
+  if (vendor.api_type !== 'statuspage') {
+    throw new Error(`${caller} requires a statuspage vendor, got ${vendor.api_type}`);
+  }
+}
+
+async function readWithScope<T>(
+  vendor: ResolvedVendor,
+  read: () => Fetched<T>,
+  options: ScopedFetchOptions,
+): Promise<{ data: T; cached: boolean; scopeIds?: ReadonlySet<string> }> {
+  const prefix = vendor.component_scope_prefix;
+  if (prefix === undefined) return read();
+  const [{ data, cached }, scopeIds] =
+    options.scopeIds !== undefined
+      ? [await read(), options.scopeIds]
+      : await Promise.all([read(), scopedComponentIds(vendor, prefix, options)]);
+  return { data, cached, scopeIds };
+}
+
+/** Narrow an incidents response to the entry's component scope when it declares one. */
+async function scopeIncidentsFeed(
+  vendor: ResolvedVendor,
+  read: () => Fetched<StatuspageIncidentsResponse>,
+  options: ScopedFetchOptions,
+): Promise<ScopedIncidents> {
+  const { data, cached, scopeIds } = await readWithScope(vendor, read, options);
+  if (scopeIds === undefined) return { data, cached, upstreamIncidents: data.incidents };
+  return {
+    data: {
+      page: { ...data.page, name: vendor.name },
+      incidents: scopeRecords(data.incidents, scopeIds),
+    },
+    cached,
+    upstreamIncidents: data.incidents,
+    scopeIds,
+  };
+}
+
+/** Narrow a scheduled-maintenances response to the entry's component scope when it declares one. */
+async function scopeMaintenancesFeed(
+  vendor: ResolvedVendor,
+  read: () => Fetched<StatuspageScheduledMaintenancesResponse>,
+  options: ScopedFetchOptions,
+): Promise<ScopedMaintenances> {
+  const { data, cached, scopeIds } = await readWithScope(vendor, read, options);
+  if (scopeIds === undefined) {
+    return { data, cached, upstreamMaintenances: data.scheduled_maintenances };
+  }
+  return {
+    data: {
+      page: { ...data.page, name: vendor.name },
+      scheduled_maintenances: scopeRecords(data.scheduled_maintenances, scopeIds),
+    },
+    cached,
+    upstreamMaintenances: data.scheduled_maintenances,
+    scopeIds,
+  };
+}
+
 /**
  * Fetch the incident list for a resolved vendor via its backend adapter, narrowed to
  * the records touching the entry's components when it declares a component scope.
@@ -311,28 +391,28 @@ export async function fetchVendorSummary(
 export async function fetchVendorIncidents(
   vendor: ResolvedVendor,
   options: FetchOptions = {},
-): Promise<{
-  data: StatuspageIncidentsResponse;
-  cached: boolean;
-  upstreamIncidents: StatuspageIncident[];
-}> {
-  const prefix = vendor.component_scope_prefix;
-  if (prefix === undefined) {
-    const { data, cached } = await backendIncidents(vendor, options);
-    return { data, cached, upstreamIncidents: data.incidents };
-  }
-  const [{ data, cached }, ids] = await Promise.all([
-    backendIncidents(vendor, options),
-    scopedComponentIds(vendor, prefix, options),
-  ]);
-  return {
-    data: {
-      page: { ...data.page, name: vendor.name },
-      incidents: scopeRecords(data.incidents, ids),
-    },
-    cached,
-    upstreamIncidents: data.incidents,
-  };
+): Promise<ScopedIncidents> {
+  return await scopeIncidentsFeed(vendor, () => backendIncidents(vendor, options), options);
+}
+
+/**
+ * Fetch unresolved incidents for a Statuspage vendor (`/api/v2/incidents/unresolved.json`),
+ * narrowed to the entry's components when it declares a component scope. Uses
+ * `statusProves: false` so a 404 or 410 (e.g. a raw incident.io URL that serves
+ * `incidents.json` without `unresolved.json`) stays `statuspage_unavailable` with its
+ * status for the caller to fall back or degrade on, while non-Statuspage JSON still
+ * classifies as `statuspage_not_found`.
+ */
+export async function fetchVendorUnresolvedIncidents(
+  vendor: ResolvedVendor,
+  options: ScopedFetchOptions = {},
+): Promise<ScopedIncidents> {
+  assertStatuspageVendor(vendor, 'fetchVendorUnresolvedIncidents');
+  return await scopeIncidentsFeed(
+    vendor,
+    () => readStatuspage(vendor, (s) => s.fetchUnresolvedIncidents(vendor.url, options), false),
+    options,
+  );
 }
 
 /**
@@ -345,28 +425,54 @@ export async function fetchVendorIncidents(
 export async function fetchVendorScheduledMaintenances(
   vendor: ResolvedVendor,
   options: FetchOptions = {},
-): Promise<{
-  data: StatuspageScheduledMaintenancesResponse;
-  cached: boolean;
-  upstreamMaintenances: StatuspageIncident[];
-}> {
-  const prefix = vendor.component_scope_prefix;
-  if (prefix === undefined) {
-    const { data, cached } = await backendScheduledMaintenances(vendor, options);
-    return { data, cached, upstreamMaintenances: data.scheduled_maintenances };
-  }
-  const [{ data, cached }, ids] = await Promise.all([
-    backendScheduledMaintenances(vendor, options),
-    scopedComponentIds(vendor, prefix, options),
-  ]);
-  return {
-    data: {
-      page: { ...data.page, name: vendor.name },
-      scheduled_maintenances: scopeRecords(data.scheduled_maintenances, ids),
-    },
-    cached,
-    upstreamMaintenances: data.scheduled_maintenances,
-  };
+): Promise<ScopedMaintenances> {
+  return await scopeMaintenancesFeed(
+    vendor,
+    () => backendScheduledMaintenances(vendor, options),
+    options,
+  );
+}
+
+/**
+ * Fetch upcoming scheduled maintenances for a Statuspage vendor
+ * (`/api/v2/scheduled-maintenances/upcoming.json`), narrowed to the entry's components
+ * when it declares a component scope. Uses `statusProves: false` so a 404 or 410 on a
+ * raw URL never overrides a working primary maintenance list with `statuspage_not_found`.
+ */
+export async function fetchVendorUpcomingScheduledMaintenances(
+  vendor: ResolvedVendor,
+  options: ScopedFetchOptions = {},
+): Promise<ScopedMaintenances> {
+  assertStatuspageVendor(vendor, 'fetchVendorUpcomingScheduledMaintenances');
+  return await scopeMaintenancesFeed(
+    vendor,
+    () =>
+      readStatuspage(
+        vendor,
+        (s) => s.fetchUpcomingScheduledMaintenances(vendor.url, options),
+        false,
+      ),
+    options,
+  );
+}
+
+/**
+ * Fetch active scheduled maintenances for a Statuspage vendor
+ * (`/api/v2/scheduled-maintenances/active.json`), narrowed to the entry's components
+ * when it declares a component scope. Uses `statusProves: false` so a 404 or 410 on a
+ * raw URL never overrides a working primary maintenance list with `statuspage_not_found`.
+ */
+export async function fetchVendorActiveScheduledMaintenances(
+  vendor: ResolvedVendor,
+  options: ScopedFetchOptions = {},
+): Promise<ScopedMaintenances> {
+  assertStatuspageVendor(vendor, 'fetchVendorActiveScheduledMaintenances');
+  return await scopeMaintenancesFeed(
+    vendor,
+    () =>
+      readStatuspage(vendor, (s) => s.fetchActiveScheduledMaintenances(vendor.url, options), false),
+    options,
+  );
 }
 
 /**

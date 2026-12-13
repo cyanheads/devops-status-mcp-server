@@ -12,15 +12,21 @@ import {
 } from '@/services/status-adapters/incidentio-adapter.js';
 import type { BackendHistory } from '@/services/status-adapters/status-dispatch.js';
 import {
+  fetchVendorActiveScheduledMaintenances,
   fetchVendorIncidents,
   fetchVendorScheduledMaintenances,
+  fetchVendorUnresolvedIncidents,
+  fetchVendorUpcomingScheduledMaintenances,
   isNotServed,
   rawTargetRejection,
   vendorHistory,
 } from '@/services/status-adapters/status-dispatch.js';
 import type { HistoryRecord, HistoryWalk } from '@/services/statuspage/incident-history.js';
 import { readIncidentHistory } from '@/services/statuspage/incident-history.js';
-import type { StatuspageIncident } from '@/services/statuspage/types.js';
+import type {
+  StatuspageIncident,
+  StatuspageIncidentsResponse,
+} from '@/services/statuspage/types.js';
 import type { ResolvedVendor } from '@/services/vendor-registry/vendor-registry-service.js';
 import { getVendorRegistryService } from '@/services/vendor-registry/vendor-registry-service.js';
 import { clampMax } from '@/utils/input-bounds.js';
@@ -129,6 +135,8 @@ function normalizeHistoryRecord(r: HistoryRecord, baseUrl: string): Incident {
 
 /** A maintenance read: the windows in the entry's scope, and every window the feed returned. */
 interface PublishedMaintenances {
+  /** Component-scope ids resolved for a shared status page, reused by secondary reads. */
+  scopeIds?: ReadonlySet<string> | undefined;
   /** Every window the feed returned, before a component scope narrowed them. */
   upstreamWindows: StatuspageIncident[];
   /** The windows touching the entry's components; every window for an unscoped entry. */
@@ -150,8 +158,15 @@ async function fetchPublishedMaintenances(
   options: { signal?: AbortSignal },
 ): Promise<PublishedMaintenances | null> {
   try {
-    const { data, upstreamMaintenances } = await fetchVendorScheduledMaintenances(vendor, options);
-    return { windows: data.scheduled_maintenances, upstreamWindows: upstreamMaintenances };
+    const { data, upstreamMaintenances, scopeIds } = await fetchVendorScheduledMaintenances(
+      vendor,
+      options,
+    );
+    return {
+      windows: data.scheduled_maintenances,
+      upstreamWindows: upstreamMaintenances,
+      scopeIds,
+    };
   } catch (err) {
     // The caller's abort is no answer from the page, whatever its reason looks like.
     options.signal?.throwIfAborted();
@@ -161,10 +176,127 @@ async function fetchPublishedMaintenances(
   }
 }
 
+/** Merge records by `id`, keeping the first occurrence (primary first, then unseen extras). */
+function mergeById(
+  primary: readonly StatuspageIncident[],
+  ...extras: readonly (readonly StatuspageIncident[])[]
+): StatuspageIncident[] {
+  const seen = new Set(primary.map((record) => record.id));
+  const merged = [...primary];
+  for (const list of extras) {
+    for (const record of list) {
+      if (seen.has(record.id)) continue;
+      seen.add(record.id);
+      merged.push(record);
+    }
+  }
+  return merged;
+}
+
+const ACTIVE_MAINTENANCE_STATUSES = new Set(['in_progress', 'verifying']);
+
+function maintenanceRank(status: string): number {
+  if (ACTIVE_MAINTENANCE_STATUSES.has(status)) return 0;
+  if (status === 'scheduled') return 1;
+  return 2;
+}
+
+/** Ascending by ISO 8601 timestamp, with missing or unreadable timestamps last. */
+function earliestFirst(a: string | null | undefined, b: string | null | undefined): number {
+  const time = (at: string | null | undefined) => {
+    const ms = at ? Date.parse(at) : Number.NaN;
+    return Number.isNaN(ms) ? Number.POSITIVE_INFINITY : ms;
+  };
+  const [x, y] = [time(a), time(b)];
+  return x === y ? 0 : x - y;
+}
+
+/**
+ * Order merged Statuspage maintenance windows under `filter: "scheduled"`: active
+ * (`in_progress` / `verifying`) first, then upcoming (`scheduled`) soonest-first by
+ * `scheduled_for`, then completed/other newest-first.
+ */
+function compareScheduledWindows(a: Incident, b: Incident): number {
+  const rankA = maintenanceRank(a.status);
+  const rankDiff = rankA - maintenanceRank(b.status);
+  if (rankDiff !== 0) return rankDiff;
+  if (rankA < 2) {
+    return (
+      earliestFirst(a.scheduled_for, b.scheduled_for) || newestFirst(a.created_at, b.created_at)
+    );
+  }
+  return (
+    newestFirst(a.scheduled_for || a.created_at, b.scheduled_for || b.created_at) ||
+    newestFirst(a.created_at, b.created_at)
+  );
+}
+
+function errorDetail(err: unknown): string {
+  return (err instanceof Error ? err.message : String(err)).replace(/\.$/, '');
+}
+
+type SecondaryMaintenancesResult = PromiseSettledResult<{
+  data: { scheduled_maintenances: StatuspageIncident[] };
+  upstreamMaintenances: StatuspageIncident[];
+} | null>;
+
+/**
+ * Reconcile secondary Statuspage maintenance reads (`upcoming.json` and `active.json`)
+ * against the primary 50-window list: merge surviving windows by id, compute whether
+ * upcoming/active windows are covered without a gap, and produce a disclosure notice for
+ * any secondary feed that failed.
+ */
+function reconcileSecondaryMaintenances(
+  primary: PublishedMaintenances,
+  upcomingResult: SecondaryMaintenancesResult,
+  activeResult: SecondaryMaintenancesResult,
+): { windows: StatuspageIncident[]; upcomingCovered: boolean; failureNotice: string | null } {
+  const upcoming =
+    upcomingResult.status === 'fulfilled' && upcomingResult.value !== null
+      ? upcomingResult.value
+      : null;
+  const active =
+    activeResult.status === 'fulfilled' && activeResult.value !== null ? activeResult.value : null;
+
+  const windows = mergeById(
+    primary.windows,
+    active?.data.scheduled_maintenances ?? [],
+    upcoming?.data.scheduled_maintenances ?? [],
+  );
+
+  const earliestWindow = earliestStart(primary.upstreamWindows);
+  const primaryIds = new Set(primary.upstreamWindows.map((w) => w.id));
+  const upcomingCovered =
+    upcoming !== null &&
+    active !== null &&
+    ((earliestWindow !== null && earliestWindow <= Date.now()) ||
+      upcoming.upstreamMaintenances.length === 0 ||
+      upcoming.upstreamMaintenances.some((w) => primaryIds.has(w.id)));
+
+  const upcomingFailed = upcomingResult.status === 'rejected';
+  const activeFailed = activeResult.status === 'rejected';
+  const failureNotice =
+    upcomingFailed && activeFailed
+      ? `The vendor's upcoming and active maintenance feeds could not be read (upcoming: ${errorDetail(upcomingResult.reason)}; active: ${errorDetail(activeResult.reason)}), so soonest upcoming and in-progress windows may be missing.`
+      : upcomingFailed
+        ? `The vendor's upcoming-maintenance feed could not be read (${errorDetail(upcomingResult.reason)}), so soonest upcoming windows may be missing.`
+        : activeFailed
+          ? `The vendor's active-maintenance feed could not be read (${errorDetail(activeResult.reason)}), so in-progress maintenance windows may be missing.`
+          : null;
+
+  return { windows, upcomingCovered, failureNotice };
+}
+
+function secondaryUnresolvedFailureGuidance(err: unknown): string {
+  return `The vendor's unresolved-incidents feed could not be read (${errorDetail(err)}), so open incidents older than the 50-incident window may be missing.`;
+}
+
+const ACTIVE_INCIDENT_STATUSES: readonly string[] = ['investigating', 'identified', 'monitoring'];
+
 /** Incident statuses each non-scheduled filter keeps; null keeps every incident. */
 const INCIDENT_STATUSES: Record<'all' | 'active' | 'resolved', readonly string[] | null> = {
   all: null,
-  active: ['investigating', 'identified', 'monitoring'],
+  active: ACTIVE_INCIDENT_STATUSES,
   resolved: ['resolved', 'postmortem'],
 };
 
@@ -540,6 +672,7 @@ function maintenanceCeilingGuidance(
   earliestMs: number | null,
   reach: MaintenanceReach,
   url: string | null,
+  upcomingCovered: boolean,
 ): string {
   const windows = reach === 'upcoming' ? 'upcoming windows' : 'windows';
   const boundary = earliestMs === null ? '' : `, which starts on ${utcDate(earliestMs)},`;
@@ -547,7 +680,7 @@ function maintenanceCeilingGuidance(
   const archive = `the status page's history archive, ${HISTORY_MAX_MONTHS} months back at most, where the page publishes one`;
   switch (reach) {
     case 'since':
-      return earliestMs !== null && earliestMs > Date.now()
+      return !upcomingCovered
         ? `${lead} are not reachable at any offset, upcoming ones included; filter: "all" with since reads the completed ones from ${archive}, and ${url ?? 'the status page'} lists the rest.`
         : `${lead} are not reachable at any offset; filter: "all" with since reads those completed windows from ${archive}${url === null ? '' : `, and ${url} lists them where it publishes none`}.`;
     case 'upcoming':
@@ -720,7 +853,7 @@ function renderIncident(inc: RenderableIncident): string[] {
 
 export const devopsGetIncidents = tool('devops_get_incidents', {
   description:
-    'Fetch incident history and scheduled maintenance windows for a vendor. Each incident carries its affected components, its resolution time, and its newest update, which holds the current state or the resolution; update_count says how many updates it has, and updates: "all" returns its whole timeline of investigator updates instead, oldest first. Filter by status to focus on active incidents (use before deploy), resolved history (for postmortem), or maintenance windows: upcoming and in-progress ones, plus completed ones on Atlassian Statuspage, incident.io, Firehydrant, and Datadog vendors (Status.io vendors list upcoming and in-progress only). Narrow further with match (terms in the title or affected component names, plus location names and IDs on Google Cloud and AWS) and since/until (a start-date range) — all applied before paging, so totals count only what they keep. Page through long histories with limit + offset — a page holds limit whole incidents while more match, and a truncated result discloses the total and returns the value to page with in nextOffset. Some vendor feeds cap their own history: when upstreamCeiling is present the vendor API returned everything it will serve, and older incidents are not reachable at a higher offset; the notice says whether since reaches them. maintenanceCeiling does the same for maintenance windows, which Atlassian Statuspage vendors list 50 at most, the most recent by start. On Atlassian Statuspage vendors, since (a date) also reads the status page\'s quarterly history archive back to that date, or 24 months back at most, where the page publishes one — not on a vendor that covers only part of a shared page, such as "sendgrid"; those records are marked source: "history" and carry the title, impact, start and end times, and final update message only. On incident.io vendors (such as "openai"), whose feed lists the last 90 days by default, since reads the page\'s incident list one calendar quarter at a time back to that date, 24 months back at most, and returns full records (source: "api"). An empty result, or a history read that stopped short of since, explains itself in notice.',
+    'Fetch incident history and scheduled maintenance windows for a vendor. Each incident carries its affected components, its resolution time, and its newest update, which holds the current state or the resolution; update_count says how many updates it has, and updates: "all" returns its whole timeline of investigator updates instead, oldest first. Filter by status to focus on active incidents (use before deploy), resolved history (for postmortem), or maintenance windows: upcoming and in-progress ones, plus completed ones on Atlassian Statuspage, incident.io, Firehydrant, and Datadog vendors (Status.io vendors list upcoming and in-progress only). Narrow further with match (terms in the title or affected component names, plus location names and IDs on Google Cloud and AWS) and since/until (a start-date range) — all applied before paging, so totals count only what they keep. Page through long histories with limit + offset — a page holds limit whole incidents while more match, and a truncated result discloses the total and returns the value to page with in nextOffset. Some vendor feeds cap their own history: when upstreamCeiling is present the vendor API returned everything it will serve, and older incidents are not reachable at a higher offset; the notice says whether since reaches them. On Atlassian Statuspage vendors, filter "active" reads the unresolved-incidents feed directly so open incidents older than the 50-incident window are still returned without hitting upstreamCeiling, and filter "all" merges unresolved incidents when the 50-incident window is full. maintenanceCeiling does the same for maintenance windows, which Atlassian Statuspage vendors list 50 at most, the most recent by start; when that list hits 50, this tool also merges the upcoming and active maintenance feeds (ordered active first, then upcoming soonest-first, then completed newest-first under filter "scheduled"). On Atlassian Statuspage vendors, since (a date) also reads the status page\'s quarterly history archive back to that date, or 24 months back at most, where the page publishes one — not on a vendor that covers only part of a shared page, such as "sendgrid"; those records are marked source: "history" and carry the title, impact, start and end times, and final update message only. On incident.io vendors (such as "openai"), whose feed lists the last 90 days by default, since reads the page\'s incident list one calendar quarter at a time back to that date, 24 months back at most, and returns full records (source: "api"). An empty result, a degraded secondary feed, or a history read that stopped short of since explains itself in notice.',
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
 
   input: z.object({
@@ -728,13 +861,13 @@ export const devopsGetIncidents = tool('devops_get_incidents', {
       .string()
       .min(1)
       .describe(
-        'Vendor slug (e.g., "github", "aws") or raw Atlassian Statuspage base URL, read at its origin and path (credentials, query, and fragment dropped). Most other backends are reached by slug only: a URL on such a vendor\'s status page (https://status.gitlab.com) is rejected with the slug to pass. A URL on an incident.io page (https://status.openai.com) reads its Statuspage-compatible API instead, which lists 25 incidents at most and no maintenance windows; pass the slug ("openai") for the page\'s full feed. Use devops_list_vendors to find slugs.',
+        'Vendor slug, display name, or spaced spelling (e.g., "github", "Amazon Web Services", "Cloud Flare"), or raw Atlassian Statuspage base URL, read at its origin and path (credentials, query, and fragment dropped). Most other backends are reached by registry entry only: a URL on such a vendor\'s status page (https://status.gitlab.com) is rejected with the slug to pass. A URL on an incident.io page (https://status.openai.com) reads its Statuspage-compatible API instead, which lists 25 incidents at most and no maintenance windows; pass the slug ("openai") for the page\'s full feed. Use devops_list_vendors to find slugs.',
       ),
     filter: z
       .enum(['all', 'active', 'resolved', 'scheduled'])
       .default('all')
       .describe(
-        'all: incidents plus scheduled maintenances. active: only incidents with status investigating/identified/monitoring. resolved: only fully resolved incidents. scheduled: only maintenance windows — upcoming and in-progress ones, plus completed ones on Atlassian Statuspage (the 50 most recent windows by start; maintenanceCeiling marks a list at that cap), incident.io ("fly-io", "supabase"), Firehydrant ("redis-cloud"), and Datadog ("datadog", "datadog-eu1") vendors; Status.io vendors ("gitlab", "neon") list upcoming and in-progress windows only. Not every vendor backend serves every filter — "aws" lists a resolved event only until it drops off its feed, "azure" lists open items only (never resolved), and "aws", "azure", "azure-devops", "gcp", and "slack" publish no maintenance windows. An empty result names which case applied.',
+        'all: incidents plus scheduled maintenances (merging unresolved incidents and upcoming/active maintenance windows when Atlassian Statuspage primary lists hit 50). active: only incidents with status investigating/identified/monitoring (reads the unresolved-incidents feed directly on Atlassian Statuspage, falling back to the 50-incident feed if unserved). resolved: only fully resolved incidents. scheduled: only maintenance windows — upcoming and in-progress ones, plus completed ones on Atlassian Statuspage (the 50 most recent windows by start, with upcoming and active feeds merged and ordered active first, then upcoming soonest-first, then completed newest-first when the list hits 50; maintenanceCeiling marks a list at that cap), incident.io ("fly-io", "supabase"), Firehydrant ("redis-cloud"), and Datadog ("datadog", "datadog-eu1") vendors; Status.io vendors ("gitlab", "neon") list upcoming and in-progress windows only. Not every vendor backend serves every filter — "aws" lists a resolved event only until it drops off its feed, "azure" lists open items only (never resolved), and "aws", "azure", "azure-devops", "gcp", and "slack" publish no maintenance windows. An empty result names which case applied.',
       ),
     limit: z
       .number()
@@ -796,8 +929,12 @@ export const devopsGetIncidents = tool('devops_get_incidents', {
     vendor: z
       .string()
       .describe(
-        'Vendor slug or URL as provided — a URL that carried credentials, a query, or a fragment is echoed as its origin and path alone.',
+        'Vendor input as provided — a URL that carried credentials, a query, or a fragment is echoed as its origin and path alone.',
       ),
+    slug: z
+      .string()
+      .nullable()
+      .describe('Canonical registry slug resolved for this vendor, or null for a raw URL.'),
     name: z.string().describe('Display name of the vendor.'),
     incidents: z
       .array(
@@ -953,19 +1090,19 @@ export const devopsGetIncidents = tool('devops_get_incidents', {
       .number()
       .optional()
       .describe(
-        'Maximum incidents the vendor\'s own status API serves in one fetch, present only when that ceiling was reached on this call. It bounds the history independently of limit and offset: incidents older than the oldest one returned cannot be fetched at any offset. On Atlassian Statuspage vendors, since reads past it from the page\'s history archive, except on a vendor that covers only part of a shared page, such as "sendgrid"; the notice says whether since reaches past it on this call. Absent when the vendor feed is unbounded, returned less than its ceiling, or since was set and the history archive was read back to it (or to its 24-month floor, when since is older).',
+        'Maximum incidents the vendor\'s own status API serves in one fetch, present only when that ceiling was reached on this call. It bounds the history independently of limit and offset: incidents older than the oldest one returned cannot be fetched at any offset. On Atlassian Statuspage vendors, since reads past it from the page\'s history archive, except on a vendor that covers only part of a shared page, such as "sendgrid"; the notice says whether since reaches past it on this call. Absent when the vendor feed is unbounded, returned less than its ceiling, on Atlassian Statuspage filter "active" when the unresolved-incidents feed served directly, or when since was set and the history archive was read back to it (or to its 24-month floor, when since is older).',
       ),
     maintenanceCeiling: z
       .number()
       .optional()
       .describe(
-        'Maximum maintenance windows the vendor\'s own scheduled-maintenance feed serves in one fetch, present only when that ceiling was reached on this call: 50 on Atlassian Statuspage vendors, whose feed keeps the most recent windows by start and offers no pagination. Windows starting before the earliest one returned are not in the list at any offset; the notice gives that start date and the way to them — filter "all" with since reads the completed ones from the status page\'s history archive where the vendor reads one, otherwise the status page. Counted on the whole feed, so a vendor that covers only part of a shared page, such as "sendgrid", carries it even when no window is in its scope. Independent of upstreamCeiling, which counts incidents, and of limit and offset. Absent on every other backend, when the feed returned fewer windows than its ceiling, or when since was set, the history archive was read back to it, and the earliest window returned had already started.',
+        'Maximum maintenance windows the vendor\'s own scheduled-maintenance feed serves in one fetch, present only when that ceiling was reached on this call: 50 on Atlassian Statuspage vendors, whose feed keeps the most recent windows by start and offers no pagination. When it hits 50, upcoming and active maintenance feeds are also fetched and merged; completed windows starting before the earliest primary window (and any upcoming gap when secondary feeds fail or do not overlap an all-future primary list) are not in the list at any offset, and the notice gives that start date and the way to them — filter "all" with since reads the completed ones from the status page\'s history archive where the vendor reads one, otherwise the status page. Counted on the whole feed, so a vendor that covers only part of a shared page, such as "sendgrid", carries it even when no window is in its scope. Independent of upstreamCeiling, which counts incidents, and of limit and offset. Absent on every other backend, when the feed returned fewer windows than its ceiling, or when since was set, the history archive was read back to it, and upcoming and in-progress windows were covered by secondary feeds.',
       ),
     notice: z
       .string()
       .optional()
       .describe(
-        'Plain-language explanation of this result — a limit over 50 that was served as 50 (with the requested and effective values), a since older than the 24-month history floor (with the date history was read back to), a since earlier than the oldest record a vendor feed that is a recent window with no history archive behind it returned, or an until without since on such a feed (with that record\'s start date), a call without since on an incident.io vendor whose page publishes incidents older than its feed\'s default 90-day window (with the date that window starts), how to page onward, why it came back empty (the vendor currently publishes nothing at all, an incident list with no record, which only filter "scheduled" can add to where the vendor publishes maintenance windows, a capped feed of a shared status page that returned nothing touching the vendor\'s components, a filter the backend cannot satisfy, an offset past the end, a since/until range or match terms that left everything out — naming the archive floor when the range reaches back past it, and where a feed that carries its page\'s whole history starts when the range ends before that), that the vendor feed capped the history (and whether since reaches past that cap), that the scheduled-maintenance feed capped the windows listed (with the start date of the earliest one it returned, and the way to the windows before it), or how far incident history was read when it stopped short of since or its floor. On a vendor that reads an umbrella status page with no components, such as "atlassian", its last sentence names the product slugs to check instead. Absent when the result needs no explanation.',
+        'Plain-language explanation of this result — a limit over 50 that was served as 50 (with the requested and effective values), a since older than the 24-month history floor (with the date history was read back to), a since earlier than the oldest record a vendor feed that is a recent window with no history archive behind it returned, or an until without since on such a feed (with that record\'s start date), a call without since on an incident.io vendor whose page publishes incidents older than its feed\'s default 90-day window (with the date that window starts), how to page onward, why it came back empty (the vendor currently publishes nothing at all, an incident list with no record, which only filter "scheduled" can add to where the vendor publishes maintenance windows, a capped feed of a shared status page that returned nothing touching the vendor\'s components, a filter the backend cannot satisfy, an offset past the end, a since/until range or match terms that left everything out — naming the archive floor when the range reaches back past it, and where a feed that carries its page\'s whole history starts when the range ends before that), that the vendor feed capped the history (and whether since reaches past that cap), that the scheduled-maintenance feed capped the windows listed (with the start date of the earliest one it returned, and the way to the windows before it), any secondary Statuspage feed (unresolved incidents, upcoming maintenances, or active maintenances) that could not be read and degraded to the surviving lists, or how far incident history was read when it stopped short of since or its floor. On a vendor that reads an umbrella status page with no components, such as "atlassian", its last sentence names the product slugs to check instead. Absent when the result needs no explanation.',
       ),
   },
 
@@ -973,7 +1110,7 @@ export const devopsGetIncidents = tool('devops_get_incidents', {
     {
       reason: 'vendor_not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'Vendor slug not in registry and input is not a valid URL.',
+      when: 'Vendor does not match any registry entry and input is not a valid URL.',
       recovery: 'Call devops_list_vendors to browse slugs or pass the full Statuspage base URL.',
     },
     {
@@ -1115,6 +1252,12 @@ export const devopsGetIncidents = tool('devops_get_incidents', {
     let feedStart: string | null = null;
     /** See defaultWindowGuidance. */
     let defaultWindow: string | null = null;
+    /** Whether secondary Statuspage maintenance reads covered upcoming/active windows without a gap. */
+    let upcomingCovered = false;
+    /** Notice when a secondary Statuspage unresolved-incidents read failed under `filter: "all"`. */
+    let secondaryUnresolvedNotice: string | null = null;
+    /** Notice when a secondary Statuspage maintenance read (`upcoming`/`active`) failed. */
+    let secondaryMaintenanceNotice: string | null = null;
 
     /**
      * What the empty-result guidance reads: the backend's capabilities, less a maintenance
@@ -1129,8 +1272,58 @@ export const devopsGetIncidents = tool('devops_get_incidents', {
         { signal: ctx.signal },
       );
       if (maintenances === null) served = { ...history, scheduledMaintenance: false };
-      incidents = (maintenances?.windows ?? []).map((i) => normalizeIncident(i, true));
       upstreamMaintenances = maintenances?.upstreamWindows ?? null;
+      if (
+        resolved.api_type === 'statuspage' &&
+        maintenances !== null &&
+        history.maintenanceCeiling !== null &&
+        maintenances.upstreamWindows.length >= history.maintenanceCeiling
+      ) {
+        const [upcomingResult, activeResult] = await Promise.allSettled([
+          fetchVendorUpcomingScheduledMaintenances(resolved, {
+            signal: ctx.signal,
+            scopeIds: maintenances.scopeIds,
+          }),
+          fetchVendorActiveScheduledMaintenances(resolved, {
+            signal: ctx.signal,
+            scopeIds: maintenances.scopeIds,
+          }),
+        ]);
+        ctx.signal.throwIfAborted();
+        const reconciled = reconcileSecondaryMaintenances(
+          maintenances,
+          upcomingResult,
+          activeResult,
+        );
+        upcomingCovered = reconciled.upcomingCovered;
+        secondaryMaintenanceNotice = reconciled.failureNotice;
+        incidents = reconciled.windows
+          .map((i) => normalizeIncident(i, true))
+          .sort(compareScheduledWindows);
+      } else {
+        incidents = (maintenances?.windows ?? []).map((i) => normalizeIncident(i, true));
+      }
+    } else if (input.filter === 'active' && resolved.api_type === 'statuspage') {
+      let activeFeed: StatuspageIncidentsResponse | null = null;
+      try {
+        const { data } = await fetchVendorUnresolvedIncidents(resolved, { signal: ctx.signal });
+        activeFeed = data;
+      } catch (err) {
+        ctx.signal.throwIfAborted();
+        if (!isNotServed(err)) throw err;
+      }
+
+      if (activeFeed === null) {
+        const { data, upstreamIncidents } = await fetchVendorIncidents(resolved, {
+          signal: ctx.signal,
+        });
+        upstreamIncidentCount = upstreamIncidents.length;
+        incidentRecords = data.incidents.length;
+        activeFeed = data;
+      }
+      incidents = activeFeed.incidents
+        .filter((i) => ACTIVE_INCIDENT_STATUSES.includes(i.status))
+        .map((i) => normalizeIncident(i, false));
     } else {
       /**
        * The maintenance list is part of an `all` result, where a failed read fails the
@@ -1146,7 +1339,11 @@ export const devopsGetIncidents = tool('devops_get_incidents', {
        * The caller's cancellation is never that failed read: it fails the call.
        */
       const incidentsRead = fetchVendorIncidents(resolved, { signal: ctx.signal });
-      const [{ data, upstreamIncidents }, maintenances, dataAvailableSince] = await Promise.all([
+      const [
+        { data, upstreamIncidents, scopeIds: incidentsScopeIds },
+        maintenances,
+        dataAvailableSince,
+      ] = await Promise.all([
         incidentsRead,
         input.filter === 'all' || (readsHistory && !historyWindows)
           ? fetchPublishedMaintenances(resolved, () => incidentsRead, {
@@ -1165,10 +1362,54 @@ export const devopsGetIncidents = tool('devops_get_incidents', {
         defaultWindow = defaultWindowGuidance(resolved.name, dataAvailableSince);
       }
       const read = maintenances instanceof Error ? null : maintenances;
-      const published = read?.windows ?? [];
+      let liveIncidents = data.incidents;
+      let published = read?.windows ?? [];
       // Under `resolved` the list only screens history records; no window is in the result.
       if (input.filter === 'all') upstreamMaintenances = read?.upstreamWindows ?? null;
       upstreamIncidentCount = upstreamIncidents.length;
+
+      if (input.filter === 'all' && resolved.api_type === 'statuspage') {
+        const needUnresolved =
+          history.incidentCeiling !== null && upstreamIncidents.length >= history.incidentCeiling;
+        const needSecondaryMaintenances =
+          read !== null &&
+          history.maintenanceCeiling !== null &&
+          read.upstreamWindows.length >= history.maintenanceCeiling;
+        if (needUnresolved || needSecondaryMaintenances) {
+          const scopeIds = incidentsScopeIds ?? read?.scopeIds;
+          const [unresolvedResult, upcomingResult, activeResult] = await Promise.allSettled([
+            needUnresolved
+              ? fetchVendorUnresolvedIncidents(resolved, { signal: ctx.signal, scopeIds })
+              : Promise.resolve(null),
+            needSecondaryMaintenances
+              ? fetchVendorUpcomingScheduledMaintenances(resolved, { signal: ctx.signal, scopeIds })
+              : Promise.resolve(null),
+            needSecondaryMaintenances
+              ? fetchVendorActiveScheduledMaintenances(resolved, { signal: ctx.signal, scopeIds })
+              : Promise.resolve(null),
+          ]);
+          ctx.signal.throwIfAborted();
+          if (needUnresolved) {
+            if (unresolvedResult.status === 'fulfilled' && unresolvedResult.value !== null) {
+              liveIncidents = mergeById(liveIncidents, unresolvedResult.value.data.incidents);
+            } else if (
+              unresolvedResult.status === 'rejected' &&
+              !isNotServed(unresolvedResult.reason)
+            ) {
+              secondaryUnresolvedNotice = secondaryUnresolvedFailureGuidance(
+                unresolvedResult.reason,
+              );
+            }
+          }
+          if (needSecondaryMaintenances && read !== null) {
+            const reconciled = reconcileSecondaryMaintenances(read, upcomingResult, activeResult);
+            published = reconciled.windows;
+            upcomingCovered = reconciled.upcomingCovered;
+            secondaryMaintenanceNotice = reconciled.failureNotice;
+          }
+        }
+      }
+
       if (!history.historyPages && (since !== undefined || until !== undefined)) {
         // Everything the call read, before a component scope, filter, range, or match narrowed it.
         const oldest = oldestStartDate([...upstreamIncidents, ...published]);
@@ -1187,7 +1428,7 @@ export const devopsGetIncidents = tool('devops_get_incidents', {
         }
       }
       const statuses = INCIDENT_STATUSES[input.filter];
-      incidents = data.incidents
+      incidents = liveIncidents
         .filter((i) => statuses === null || statuses.includes(i.status))
         .map((i) => normalizeIncident(i, false));
       if (input.filter === 'all') {
@@ -1197,7 +1438,7 @@ export const devopsGetIncidents = tool('devops_get_incidents', {
       /** Records the history read added beside the live lists, of any status. */
       let historyRecords = 0;
       // The live lists win: a history record is added only when neither carries its id.
-      const known = new Set([...data.incidents, ...published].map((i) => i.id));
+      const known = new Set([...liveIncidents, ...published].map((i) => i.id));
       if (readsHistory && historyWindows) {
         const windows = await readIncidentioHistory(
           resolved,
@@ -1238,7 +1479,7 @@ export const devopsGetIncidents = tool('devops_get_incidents', {
         }
         walk = archive;
       }
-      incidentRecords = data.incidents.length + historyRecords;
+      incidentRecords = liveIncidents.length + historyRecords;
       merged = input.filter === 'all' || walk !== null;
     }
 
@@ -1260,9 +1501,10 @@ export const devopsGetIncidents = tool('devops_get_incidents', {
      * The maintenance feed's own ceiling, counted on every window it returned. The feed
      * keeps the most recent windows by start, so the ones it left out start before its
      * earliest. History read back to `since` holds those as completed windows, which lifts
-     * the ceiling once that earliest window has started; the archive holds no upcoming
-     * window, so it never lifts it for windows still ahead. An archive read only back to its
-     * 24-month floor lifts nothing: the feed's list can reach past that floor.
+     * the ceiling only once secondary feeds covered upcoming/active windows without a gap;
+     * the archive holds no upcoming window, so it never lifts it when upcoming coverage is
+     * unestablished. An archive read only back to its 24-month floor lifts nothing: the
+     * feed's list can reach past that floor.
      */
     const earliestWindow =
       upstreamMaintenances === null ? null : earliestStart(upstreamMaintenances);
@@ -1272,7 +1514,7 @@ export const devopsGetIncidents = tool('devops_get_incidents', {
       history.maintenanceCeiling !== null &&
       upstreamMaintenances !== null &&
       upstreamMaintenances.length >= history.maintenanceCeiling &&
-      !(archiveReadToSince && earliestWindow !== null && earliestWindow <= Date.now())
+      !(archiveReadToSince && upcomingCovered)
         ? history.maintenanceCeiling
         : null;
 
@@ -1373,6 +1615,7 @@ export const devopsGetIncidents = tool('devops_get_incidents', {
         (until === undefined || until >= floor);
       notices.push(upstreamCeilingGuidance(upstreamCeiling, resolved.url, sinceReaches));
     }
+    if (secondaryUnresolvedNotice !== null) notices.push(secondaryUnresolvedNotice);
     if (maintenanceCeiling !== null) {
       ctx.enrich({ maintenanceCeiling });
       /**
@@ -1407,9 +1650,11 @@ export const devopsGetIncidents = tool('devops_get_incidents', {
           earliestWindow,
           reach,
           upstreamCeiling === null ? resolved.url : null,
+          upcomingCovered,
         ),
       );
     }
+    if (secondaryMaintenanceNotice !== null) notices.push(secondaryMaintenanceNotice);
     if (archiveSince !== undefined && walk?.gap) {
       notices.push(historyGapGuidance(resolved.name, archiveSince, walk, historyWindows));
     }
@@ -1457,6 +1702,7 @@ export const devopsGetIncidents = tool('devops_get_incidents', {
 
     return {
       vendor,
+      slug: resolved.slug,
       name: resolved.name,
       incidents: page,
       total_returned: page.length,
@@ -1465,8 +1711,12 @@ export const devopsGetIncidents = tool('devops_get_incidents', {
   },
 
   format: (result) => {
+    const label =
+      result.slug !== null && result.slug !== result.vendor
+        ? `${vendorInline(result.vendor)} → ${result.slug}`
+        : vendorInline(result.vendor);
     const lines = [
-      `## ${result.name} (${result.vendor}) — ${result.total_returned} incidents`,
+      `## ${vendorInline(result.name)} (${label}) — ${result.total_returned} incidents`,
       `**URL:** ${result.statuspage_url}`,
       '',
     ];

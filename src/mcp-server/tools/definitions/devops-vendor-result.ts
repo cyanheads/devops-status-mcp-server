@@ -131,7 +131,13 @@ export const VendorResultSchema = z
     vendor: z
       .string()
       .describe(
-        'Vendor slug or URL as provided — a URL that carried credentials, a query, or a fragment is echoed as its origin and path alone.',
+        'Vendor input as provided — a URL that carried credentials, a query, or a fragment is echoed as its origin and path alone.',
+      ),
+    slug: z
+      .string()
+      .nullable()
+      .describe(
+        'Canonical registry slug resolved for this vendor, or null for a raw URL or an unresolved input.',
       ),
     name: z.string().describe('Display name of the vendor.'),
     indicator: z
@@ -346,15 +352,19 @@ export function renderWindowEnd(scheduledUntil: string | null): string {
 /**
  * Render a vendor result block for use in format(). Every string the status page wrote
  * — the page name, status description, component names and descriptions, incident and
- * maintenance fields — is flattened and escaped inline, and each incident's latest update
- * is quoted beneath it.
+ * maintenance fields — and the echoed vendor input are flattened and escaped inline, and
+ * each incident's latest update is quoted beneath it.
  */
 export function renderVendorBlock(v: VendorResult): string[] {
   const lines: string[] = [];
   const icon = v.error ? '❓' : RATING_ICON[vendorRating(v)];
-  lines.push(`### ${icon} ${vendorInline(v.name)} (${v.vendor})`);
+  const label =
+    v.slug !== null && v.slug !== v.vendor
+      ? `${vendorInline(v.vendor)} → ${v.slug}`
+      : vendorInline(v.vendor);
+  lines.push(`### ${icon} ${vendorInline(v.name)} (${label})`);
   lines.push(`**Status:** ${vendorInline(v.description)} | **Indicator:** ${v.indicator}`);
-  if (v.error) lines.push(`**Error:** ${v.error}`);
+  if (v.error) lines.push(`**Error:** ${vendorInline(v.error)}`);
   if (v.degraded_components.length > 0) {
     lines.push(...renderDegradedComponents(v.degraded_components));
   }
@@ -411,12 +421,14 @@ export function renderVendorBlock(v: VendorResult): string[] {
  */
 export function vendorErrorResult(
   vendor: string,
+  slug: string | null,
   name: string,
   statuspageUrl: string,
   error: string,
 ): VendorResult {
   return {
     vendor,
+    slug,
     name,
     indicator: 'none',
     description: 'Unknown',
@@ -540,10 +552,9 @@ function componentList(names: readonly string[]): string {
  * Build a `devops_suggest_action` suggestion for every vendor with an active problem.
  *
  * `prepared` and `results` are index-aligned — `fetchVendorResults` returns one result
- * per prepared entry, in order. The pairing is what supplies the canonical slug:
- * `VendorResult.vendor` echoes the caller's input ("GitHub"), while the registry slug
- * ("github") lives only on the resolved target. A raw URL has no slug, so it passes the
- * normalized URL the status page was fetched from.
+ * per prepared entry, in order. The pairing supplies the canonical slug ("github") for a
+ * registry entry even when `VendorResult.vendor` echoes a display name or mixed-case input,
+ * and the normalized status page URL for a raw URL (which has `slug: null`).
  *
  * A vendor qualifies on its indicator or on an open incident rated minor or worse; a page
  * can read `none` while such an incident is open. `vendor_indicator` is passed only when it
@@ -764,8 +775,10 @@ export type ComponentOptions = {
 
 /** Arguments for {@link buildVendorResult}. */
 export type BuildVendorResultArgs = ComponentOptions & {
-  /** Vendor slug or URL exactly as the caller provided it. */
+  /** Vendor input as the caller provided it (sanitized origin+path for a raw URL carrying extras). */
   vendorInput: string;
+  /** Canonical registry slug resolved for this vendor, or null for a raw URL. */
+  slug: string | null;
   /** Status page base URL the data was fetched from. */
   url: string;
   /** Registry display name, used when the page omits its own. */
@@ -801,6 +814,7 @@ export type BuiltVendorResult = {
 export function buildVendorResult(args: BuildVendorResultArgs): BuiltVendorResult {
   const {
     vendorInput,
+    slug,
     url,
     name,
     data,
@@ -823,6 +837,7 @@ export function buildVendorResult(args: BuildVendorResultArgs): BuiltVendorResul
 
   const result: VendorResult = {
     vendor: vendorInput,
+    slug,
     name: data.page.name || name,
     indicator: data.status.indicator,
     description: data.status.description,
@@ -993,7 +1008,7 @@ export async function fetchVendorResults(
     prepared.map(async (p): Promise<BuiltVendorResult> => {
       if (!p.ok) {
         return {
-          result: vendorErrorResult(p.input, p.name, p.url, p.message),
+          result: vendorErrorResult(p.input, null, p.name, p.url, p.message),
           componentsMatched: 0,
           componentsShown: 0,
           componentsPast: 0,
@@ -1003,6 +1018,7 @@ export async function fetchVendorResults(
       const { data, cached } = await fetchVendorSummary(p.target, { signal: ctx.signal });
       return buildVendorResult({
         vendorInput: p.input,
+        slug: p.target.slug,
         url: p.target.url,
         name: p.target.name,
         data,
@@ -1081,6 +1097,7 @@ export async function fetchVendorResults(
     return {
       result: vendorErrorResult(
         p.input,
+        p.ok ? p.target.slug : null,
         p.ok ? p.target.name : p.name,
         p.ok ? p.target.url : p.url,
         vendorErrorMessage(s.reason),

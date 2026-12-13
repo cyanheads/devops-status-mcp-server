@@ -26,7 +26,7 @@ import {
 
 export const devopsStatusCheck = tool('devops_status_check', {
   description:
-    'Check the current health status for one or more vendors. Accepts registered vendor slugs (e.g., "github", "aws", "gcp", "gitlab") or raw Atlassian Statuspage base URLs. Registry entries are served by each vendor\'s native status API (Statuspage, incident.io, Status.io, Slack, AWS Health, Google Cloud Service Health, Azure status, Azure DevOps status, Firehydrant, Datadog) and normalized to one shape. Returns per-vendor operational indicator as the vendor published it (none = no degradation reported, minor, major, critical, maintenance = scheduled window), degraded components, and active incidents; summary counts each vendor at the worse of its indicator and its worst open incident rated minor or worse. Use mode: "detailed" for component lists and maintenance windows, narrowed with component_filter, bounded by component_limit, and paged with component_offset. Batch-friendly — pass a list to check your full stack in one call; up to 20 vendors are checked per call, and any past the 20th come back in deferred_vendors to resend. A vendor that cannot be resolved or reached is reported in its own result row, so one bad entry never discards the rest. Every vendor with an active problem gets a pre-filled devops_suggest_action call in nextToolSuggestions.',
+    'Check the current health status for one or more vendors. Accepts registered vendor slugs, display names, or spaced spellings (e.g., "github", "Amazon Web Services", "Cloud Flare") or raw Atlassian Statuspage base URLs. Registry entries are served by each vendor\'s native status API (Statuspage, incident.io, Status.io, Slack, AWS Health, Google Cloud Service Health, Azure status, Azure DevOps status, Firehydrant, Datadog) and normalized to one shape. Returns per-vendor operational indicator as the vendor published it (none = no degradation reported, minor, major, critical, maintenance = scheduled window), degraded components, and active incidents; summary counts each vendor at the worse of its indicator and its worst open incident rated minor or worse. Use mode: "detailed" for component lists and maintenance windows, narrowed with component_filter, bounded by component_limit, and paged with component_offset. Batch-friendly — pass a list to check your full stack in one call; up to 20 vendors are checked per call, and any past the 20th come back in deferred_vendors to resend. A vendor that cannot be resolved or reached is reported in its own result row, so one bad entry never discards the rest. Every vendor with an active problem gets a pre-filled devops_suggest_action call in nextToolSuggestions.',
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
 
   input: z.object({
@@ -35,12 +35,14 @@ export const devopsStatusCheck = tool('devops_status_check', {
         z
           .string()
           .min(1)
-          .describe('A vendor slug (e.g., "github") or raw Atlassian Statuspage base URL.'),
+          .describe(
+            'A vendor slug, display name, or spaced spelling (e.g., "github", "Amazon Web Services", "Cloud Flare"), or a raw Atlassian Statuspage base URL.',
+          ),
       )
       .min(1)
       .max(MAX_VENDORS_INPUT)
       .describe(
-        'Vendor slugs from the built-in registry (e.g., "github", "aws") or raw Atlassian Statuspage base URLs, read at their origin and path (credentials, query, and fragment dropped). Most non-Statuspage backends are supported via registry slugs only: a URL on such a vendor\'s status page (https://status.gitlab.com) gets an error row naming its slug. A URL on an incident.io page (https://status.openai.com) is read through its Statuspage-compatible API instead, which lists 25 components and 25 incidents at most, with no component groups, and any maintenance window it lists comes without its start and end times; its slug ("openai") reads the page\'s full feed. Mix freely. Use devops_list_vendors to discover available slugs. The first 20 are checked, in the order given; entries past the 20th are returned unchecked in deferred_vendors to resend in another call. Lists longer than 100 are rejected.',
+        'Vendor slugs, display names, or spaced spellings from the built-in registry (e.g., "github", "Amazon Web Services", "Cloud Flare"), or raw Atlassian Statuspage base URLs, read at their origin and path (credentials, query, and fragment dropped). Most non-Statuspage backends are supported via registry entries only: a URL on such a vendor\'s status page (https://status.gitlab.com) gets an error row naming its slug. A URL on an incident.io page (https://status.openai.com) is read through its Statuspage-compatible API instead, which lists 25 components and 25 incidents at most, with no component groups, and any maintenance window it lists comes without its start and end times; its slug ("openai") reads the page\'s full feed. Mix freely. Use devops_list_vendors to discover available slugs. The first 20 are checked, in the order given; entries past the 20th are returned unchecked in deferred_vendors to resend in another call. Lists longer than 100 are rejected.',
       ),
     mode: z
       .enum(['summary', 'detailed'])
@@ -154,7 +156,7 @@ export const devopsStatusCheck = tool('devops_status_check', {
     {
       reason: 'vendor_not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'No requested vendor among the first 20 could be checked and the first failure was an entry that matches no registry slug and is not a valid URL.',
+      when: 'No requested vendor among the first 20 could be checked and the first failure was an entry that matches no registry vendor and is not a valid URL.',
       recovery:
         'Call devops_list_vendors to browse available slugs, or pass a full Statuspage base URL (e.g., "https://www.githubstatus.com").',
     },

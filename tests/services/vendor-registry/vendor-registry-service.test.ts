@@ -6,6 +6,7 @@
 import { beforeAll, describe, expect, it } from 'vitest';
 import { VENDOR_REGISTRY } from '@/data/vendor-registry.js';
 import {
+  compactVendorKey,
   getVendorRegistryService,
   initVendorRegistryService,
   pageServesStatuspageApi,
@@ -173,6 +174,76 @@ describe('VendorRegistryService', () => {
       const service = getVendorRegistryService();
       expect(service.getBySlugOrName('nonexistent-vendor-xyz')).toBeUndefined();
     });
+
+    it('resolves compacted spellings and display names in both resolve() and getBySlugOrName() (#112)', () => {
+      const service = getVendorRegistryService();
+      const cases: readonly [string, string][] = [
+        ['Amazon Web Services', 'aws'],
+        ['amazon web services', 'aws'],
+        ['Cloud Flare', 'cloudflare'],
+        ['Fly.io', 'fly-io'],
+        ['flyio', 'fly-io'],
+        ['Redis Cloud', 'redis-cloud'],
+        ['a.w.s.', 'aws'],
+        ['g-c-p', 'gcp'],
+        ['  GitHub  ', 'github'],
+        ['\tGitHub\n', 'github'],
+        ['  Amazon Web Services  ', 'aws'],
+      ];
+      for (const [input, expectedSlug] of cases) {
+        expect(
+          service.getBySlugOrName(input)?.slug,
+          `getBySlugOrName(${JSON.stringify(input)})`,
+        ).toBe(expectedSlug);
+        expect(service.resolve(input)?.slug, `resolve(${JSON.stringify(input)})`).toBe(
+          expectedSlug,
+        );
+      }
+    });
+
+    it('rejects partial words, control characters after trimming, empty compacted keys, and non-ASCII extras (#112)', () => {
+      const service = getVendorRegistryService();
+      const rejected = [
+        'cloud',
+        'Sendinblue',
+        'Claude',
+        'Akamai Cloud',
+        '---',
+        '   ',
+        '',
+        '...',
+        'github\n---',
+        'github\r\n---',
+        'cloud\tflare',
+        'aws\x00',
+        'aws\x7f',
+        'aws日本語',
+        'githubé',
+      ];
+      for (const input of rejected) {
+        expect(
+          service.getBySlugOrName(input),
+          `getBySlugOrName(${JSON.stringify(input)})`,
+        ).toBeUndefined();
+        expect(service.resolve(input), `resolve(${JSON.stringify(input)})`).toBeNull();
+      }
+    });
+
+    it('keeps raw URLs out of registry lookup so userinfo, query, and fragment stripping still runs (#112)', () => {
+      const service = getVendorRegistryService();
+      const urls = [
+        'https://status.github.com',
+        'https://www.githubstatus.com?ref=1',
+        'https://aws',
+        'http://github',
+      ];
+      for (const url of urls) {
+        expect(service.getBySlugOrName(url), `getBySlugOrName(${url})`).toBeUndefined();
+        const resolved = service.resolve(url);
+        expect(resolved?.slug, `resolve(${url}).slug`).toBeNull();
+        expect(resolved?.api_type).toBe('statuspage');
+      }
+    });
   });
 
   it('search returns all entries when no filters', () => {
@@ -316,6 +387,24 @@ describe('VENDOR_REGISTRY integrity', () => {
   it('has unique display names (getBySlugOrName resolution depends on it)', () => {
     const names = VENDOR_REGISTRY.map((v) => v.name.toLowerCase());
     expect(new Set(names).size).toBe(names.length);
+  });
+
+  it('has unique non-empty compacted slugs and display names across all entries (#112)', () => {
+    const seen = new Map<string, string>();
+    for (const v of VENDOR_REGISTRY) {
+      const keys = new Set([compactVendorKey(v.slug), compactVendorKey(v.name)]);
+      for (const key of keys) {
+        expect(key.length, `${v.slug} compacted key`).toBeGreaterThan(0);
+        const owner = seen.get(key);
+        expect(
+          owner,
+          `compacted key "${key}" collides between "${owner}" and "${v.slug}"`,
+        ).toBeUndefined();
+        seen.set(key, v.slug);
+      }
+    }
+    // 71 entries currently produce 87 distinct compacted keys (71 slugs + 16 distinct names).
+    expect(seen.size).toBeGreaterThanOrEqual(VENDOR_REGISTRY.length);
   });
 
   it('every entry has an https URL (the auth0 http exception is gone)', () => {

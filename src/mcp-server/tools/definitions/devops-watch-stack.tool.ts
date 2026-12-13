@@ -115,12 +115,16 @@ export const devopsWatchStack = tool('devops_watch_stack', {
   input: z.object({
     vendors: z
       .array(
-        z.string().describe('A vendor slug (e.g., "github") or raw Atlassian Statuspage base URL.'),
+        z
+          .string()
+          .describe(
+            'A vendor slug, display name, or spaced spelling (e.g., "github", "Amazon Web Services", "Cloud Flare"), or a raw Atlassian Statuspage base URL.',
+          ),
       )
       .max(MAX_VENDORS_INPUT)
       .optional()
       .describe(
-        'Vendor slugs (e.g., "github", "aws") or raw Atlassian Statuspage base URLs, read and saved at their origin and path (credentials, query, and fragment dropped). Most other backends are reached by registry slug only: a URL on such a vendor\'s status page (https://status.gitlab.com) gets an error row naming its slug. A URL on an incident.io page (https://status.openai.com) is read through its Statuspage-compatible API instead, which lists 25 components and 25 incidents at most, with no component groups, and any maintenance window it lists comes without its start and end times; its slug ("openai") reads the page\'s full feed. When provided, saves this list as the stack where stacks are saved; a list longer than 20 is then rejected and nothing is saved. When omitted, uses the previously saved list for stack_name; required on every call on a deployment that does not authenticate callers, which saves no stacks — there the first 20 are checked and the rest return in deferred_vendors. Lists longer than 100 are rejected.',
+        'Vendor slugs, display names, or spaced spellings (e.g., "github", "Amazon Web Services", "Cloud Flare"), or raw Atlassian Statuspage base URLs, read and saved at their origin and path (credentials, query, and fragment dropped). Registry entries are persisted as their canonical slug. Most other backends are reached by registry entry only: a URL on such a vendor\'s status page (https://status.gitlab.com) gets an error row naming its slug. A URL on an incident.io page (https://status.openai.com) is read through its Statuspage-compatible API instead, which lists 25 components and 25 incidents at most, with no component groups, and any maintenance window it lists comes without its start and end times; its slug ("openai") reads the page\'s full feed. When provided, saves this list as the stack where stacks are saved; a list longer than 20 is then rejected and nothing is saved. When omitted, uses the previously saved list for stack_name; required on every call on a deployment that does not authenticate callers, which saves no stacks — there the first 20 are checked and the rest return in deferred_vendors. Lists longer than 100 are rejected.',
       ),
     stack_name: z
       .string()
@@ -285,7 +289,7 @@ export const devopsWatchStack = tool('devops_watch_stack', {
     {
       reason: 'vendor_not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'No vendor in the stack could be checked and the first failure was an entry that matches no registry slug and is not a valid URL.',
+      when: 'No vendor in the stack could be checked and the first failure was an entry that matches no registry vendor and is not a valid URL.',
       recovery:
         'Call devops_list_vendors to find available slugs or pass a full Statuspage base URL.',
     },
@@ -379,9 +383,11 @@ export const devopsWatchStack = tool('devops_watch_stack', {
     if (!persist) {
       ctx.enrich({ persistence_notice: NOT_PERSISTED_NOTICE });
     } else if (provided.length > 0) {
+      // Persist canonical slugs for registry matches and sanitized URLs for raw URLs,
+      // keeping 1-to-1 order without silent deduplication.
       await ctx.state.set(
         stateKey,
-        prepared.filter((p) => p.ok).map((p) => p.input),
+        prepared.filter((p) => p.ok).map((p) => p.target.slug ?? p.input),
       );
       stackPersisted = true;
     }

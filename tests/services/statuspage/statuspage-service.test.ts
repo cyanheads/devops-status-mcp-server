@@ -218,22 +218,28 @@ describe('StatuspageService', () => {
    * value off the known schema are not.
    */
   describe('lacksStatuspageFields (#103)', () => {
-    async function rejection(name: string, respond: () => Response) {
+    const READS = {
+      summary: (s: StatuspageService, url: string) => s.fetchSummary(url),
+      incidents: (s: StatuspageService, url: string) => s.fetchIncidents(url),
+      'incidents/unresolved': (s: StatuspageService, url: string) =>
+        s.fetchUnresolvedIncidents(url),
+      'scheduled-maintenances': (s: StatuspageService, url: string) =>
+        s.fetchScheduledMaintenances(url),
+      'scheduled-maintenances/upcoming': (s: StatuspageService, url: string) =>
+        s.fetchUpcomingScheduledMaintenances(url),
+      'scheduled-maintenances/active': (s: StatuspageService, url: string) =>
+        s.fetchActiveScheduledMaintenances(url),
+    } as const;
+    type EndpointName = keyof typeof READS;
+
+    async function rejection(name: EndpointName, respond: () => Response) {
       http.route({ match: new RegExp(`/api/v2/${name}\\.json$`), respond });
-      const service = new StatuspageService();
-      const url = freshUrl();
-      const read =
-        name === 'summary'
-          ? service.fetchSummary(url)
-          : name === 'incidents'
-            ? service.fetchIncidents(url)
-            : service.fetchScheduledMaintenances(url);
-      return read.catch((e: unknown) => e);
+      return READS[name](new StatuspageService(), freshUrl()).catch((e: unknown) => e);
     }
 
     it('is true for JSON missing a top-level Statuspage field, on every endpoint', async () => {
       const echo = () => Response.json({ args: {}, headers: {}, method: 'GET' });
-      for (const name of ['summary', 'incidents', 'scheduled-maintenances']) {
+      for (const name of Object.keys(READS) as EndpointName[]) {
         const err = await rejection(name, echo);
         expect((err as McpError).data).toMatchObject({ reason: 'statuspage_unavailable' });
         expect(lacksStatuspageFields(err), name).toBe(true);
@@ -616,6 +622,169 @@ describe('StatuspageService', () => {
       const { data } = await new StatuspageService().fetchIncidents(freshUrl());
 
       expect(bodies(data.incidents)).toEqual([plain]);
+    });
+  });
+
+  describe('secondary incident and maintenance endpoints (#109, #113)', () => {
+    /** Live capture from https://status.twilio.com/api/v2/scheduled-maintenances/active.json (2026-12-13). */
+    const TWILIO_ACTIVE_CAPTURE = {
+      page: {
+        id: 'gpkpyklzq55q',
+        name: 'Twilio',
+        url: 'https://status.twilio.com',
+        time_zone: 'America/Los_Angeles',
+        updated_at: '2026-12-13T08:46:51.377-08:00',
+      },
+      scheduled_maintenances: [
+        {
+          id: 'mdx7tjz7jfpt',
+          name: 'Russia SMS Carrier Maintenance',
+          status: 'in_progress',
+          created_at: '2026-12-08T07:28:59.842-08:00',
+          monitoring_at: null,
+          resolved_at: null,
+          impact: 'maintenance',
+          shortlink: 'https://stspg.io/dxz6s6tlswz0',
+          started_at: '2026-12-08T07:28:59.835-08:00',
+          page_id: 'gpkpyklzq55q',
+          scheduled_for: '2026-12-10T12:00:00.000-08:00',
+          scheduled_until: '2026-12-16T17:00:00.000-08:00',
+          components: [],
+          incident_updates: [
+            {
+              id: 'dgwg6c12k45q',
+              status: 'scheduled',
+              body: '<p>Planned maintenance.<br><br>10 December 2026 at 12:00 PST</p>',
+              created_at: '2026-12-08T07:28:59.911-08:00',
+              display_at: '2026-12-08T07:28:59.911-08:00',
+              affected_components: null,
+            },
+          ],
+        },
+      ],
+    };
+
+    it('fetchUnresolvedIncidents hits /api/v2/incidents/unresolved.json, caches, and converts HTML once', async () => {
+      const url = freshUrl();
+      http.route(
+        endpoint('incidents/unresolved', {
+          page: MOCK_SUMMARY.page,
+          incidents: [
+            {
+              id: '0ocqieaifg7h',
+              name: 'Workers Event Subscription events',
+              impact: 'minor',
+              status: 'identified',
+              created_at: '2026-11-10T01:53:58.905Z',
+              vendor_extra: 'preserved',
+              incident_updates: [
+                {
+                  id: 'u1',
+                  status: 'identified',
+                  body: '<p>Literal &amp;lt;b&amp;gt; and <a href="https://example.com">status</a>.</p>',
+                  created_at: '2026-11-11T05:05:06.331Z',
+                  display_at: '2026-11-11T05:05:06.331Z',
+                  affected_components: null,
+                },
+              ],
+            },
+          ],
+        }),
+      );
+      const service = new StatuspageService();
+
+      const first = await service.fetchUnresolvedIncidents(url);
+      const second = await service.fetchUnresolvedIncidents(url);
+
+      expect(http.calls.map((c) => c.request.url)).toEqual([
+        `${url}/api/v2/incidents/unresolved.json`,
+      ]);
+      expect(first.cached).toBe(false);
+      expect(second.cached).toBe(true);
+      expect(first.data.incidents[0]?.incident_updates[0]?.body).toBe(
+        'Literal &lt;b&gt; and status (https://example.com).',
+      );
+      expect(second.data.incidents[0]?.incident_updates[0]?.body).toBe(
+        'Literal &lt;b&gt; and status (https://example.com).',
+      );
+      expect((first.data.incidents[0] as unknown as { vendor_extra: string }).vendor_extra).toBe(
+        'preserved',
+      );
+    });
+
+    it('fetchUpcomingScheduledMaintenances and fetchActiveScheduledMaintenances hit their endpoints, cache, and convert HTML', async () => {
+      const url = freshUrl();
+      http.route(
+        endpoint('scheduled-maintenances/upcoming', {
+          page: TWILIO_ACTIVE_CAPTURE.page,
+          scheduled_maintenances: [
+            {
+              ...TWILIO_ACTIVE_CAPTURE.scheduled_maintenances[0]!,
+              id: 'up-1',
+              status: 'scheduled',
+            },
+          ],
+        }),
+        endpoint('scheduled-maintenances/active', TWILIO_ACTIVE_CAPTURE),
+      );
+      const service = new StatuspageService();
+
+      const up1 = await service.fetchUpcomingScheduledMaintenances(url);
+      const up2 = await service.fetchUpcomingScheduledMaintenances(url);
+      const act1 = await service.fetchActiveScheduledMaintenances(url);
+      const act2 = await service.fetchActiveScheduledMaintenances(url);
+
+      expect(http.calls.map((c) => c.request.url)).toEqual([
+        `${url}/api/v2/scheduled-maintenances/upcoming.json`,
+        `${url}/api/v2/scheduled-maintenances/active.json`,
+      ]);
+      expect(up1.cached).toBe(false);
+      expect(up2.cached).toBe(true);
+      expect(act1.cached).toBe(false);
+      expect(act2.cached).toBe(true);
+      expect(act1.data.scheduled_maintenances[0]?.incident_updates[0]?.body).toBe(
+        'Planned maintenance.\n10 December 2026 at 12:00 PST',
+      );
+      expect(up1.data.scheduled_maintenances[0]?.incident_updates[0]?.body).not.toContain('<p>');
+    });
+
+    it('surfaces 404 with status and does not cache invalid payloads on secondary endpoints', async () => {
+      const url = freshUrl();
+      http.route(
+        {
+          match: `${url}/api/v2/incidents/unresolved.json`,
+          respond: () => new Response('<html>404</html>', { status: 404 }),
+        },
+        endpoint('scheduled-maintenances/upcoming', { bad: true }),
+        {
+          match: `${url}/api/v2/scheduled-maintenances/active.json`,
+          respond: () => new Response(null, { status: 503 }),
+        },
+      );
+      const service = new StatuspageService();
+
+      const unresErr = await service.fetchUnresolvedIncidents(url).catch((e: unknown) => e);
+      expect(unresErr).toBeInstanceOf(McpError);
+      expect((unresErr as McpError).data).toMatchObject({
+        reason: 'statuspage_unavailable',
+        status: 404,
+      });
+
+      await expect(service.fetchUpcomingScheduledMaintenances(url)).rejects.toMatchObject({
+        data: { reason: 'statuspage_unavailable' },
+      });
+      await expect(service.fetchUpcomingScheduledMaintenances(url)).rejects.toMatchObject({
+        data: { reason: 'statuspage_unavailable' },
+      });
+      expect(
+        http.calls.filter((c) => c.request.url.endsWith('/scheduled-maintenances/upcoming.json')),
+      ).toHaveLength(2);
+
+      const actErr = await service.fetchActiveScheduledMaintenances(url).catch((e: unknown) => e);
+      expect((actErr as McpError).data).toMatchObject({
+        reason: 'statuspage_unavailable',
+        status: 503,
+      });
     });
   });
 });

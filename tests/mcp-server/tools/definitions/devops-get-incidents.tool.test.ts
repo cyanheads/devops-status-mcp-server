@@ -112,21 +112,30 @@ vi.mock('@/services/statuspage/statuspage-service.js', async (importOriginal) =>
   const { lacksStatuspageFields } =
     await importOriginal<typeof import('@/services/statuspage/statuspage-service.js')>();
   const mockFetchIncidents = vi.fn();
+  const mockFetchUnresolvedIncidents = vi.fn();
   const mockFetchScheduledMaintenances = vi.fn();
+  const mockFetchUpcomingScheduledMaintenances = vi.fn();
+  const mockFetchActiveScheduledMaintenances = vi.fn();
   const mockFetchHistory = vi.fn();
   // Read only for an entry scoped to part of a shared page, for its component table.
   const mockFetchSummary = vi.fn();
   return {
     getStatuspageService: () => ({
       fetchIncidents: mockFetchIncidents,
+      fetchUnresolvedIncidents: mockFetchUnresolvedIncidents,
       fetchScheduledMaintenances: mockFetchScheduledMaintenances,
+      fetchUpcomingScheduledMaintenances: mockFetchUpcomingScheduledMaintenances,
+      fetchActiveScheduledMaintenances: mockFetchActiveScheduledMaintenances,
       fetchHistory: mockFetchHistory,
       fetchSummary: mockFetchSummary,
     }),
     initStatuspageService: vi.fn(),
     lacksStatuspageFields,
     _mockFetchIncidents: mockFetchIncidents,
+    _mockFetchUnresolvedIncidents: mockFetchUnresolvedIncidents,
     _mockFetchScheduledMaintenances: mockFetchScheduledMaintenances,
+    _mockFetchUpcomingScheduledMaintenances: mockFetchUpcomingScheduledMaintenances,
+    _mockFetchActiveScheduledMaintenances: mockFetchActiveScheduledMaintenances,
     _mockFetchHistory: mockFetchHistory,
     _mockFetchSummary: mockFetchSummary,
   };
@@ -217,12 +226,18 @@ async function useRealStatuspageService() {
   const real = new actual.StatuspageService();
   const {
     _mockFetchIncidents,
+    _mockFetchUnresolvedIncidents,
     _mockFetchScheduledMaintenances,
+    _mockFetchUpcomingScheduledMaintenances,
+    _mockFetchActiveScheduledMaintenances,
     _mockFetchHistory,
     _mockFetchSummary,
   } = (await import('@/services/statuspage/statuspage-service.js')) as unknown as {
     _mockFetchIncidents: ReturnType<typeof vi.fn>;
+    _mockFetchUnresolvedIncidents: ReturnType<typeof vi.fn>;
     _mockFetchScheduledMaintenances: ReturnType<typeof vi.fn>;
+    _mockFetchUpcomingScheduledMaintenances: ReturnType<typeof vi.fn>;
+    _mockFetchActiveScheduledMaintenances: ReturnType<typeof vi.fn>;
     _mockFetchHistory: ReturnType<typeof vi.fn>;
     _mockFetchSummary: ReturnType<typeof vi.fn>;
   };
@@ -233,9 +248,21 @@ async function useRealStatuspageService() {
   _mockFetchIncidents.mockImplementation((...args: Parameters<typeof real.fetchIncidents>) =>
     real.fetchIncidents(...args),
   );
+  _mockFetchUnresolvedIncidents.mockImplementation(
+    (...args: Parameters<typeof real.fetchUnresolvedIncidents>) =>
+      real.fetchUnresolvedIncidents(...args),
+  );
   _mockFetchScheduledMaintenances.mockImplementation(
     (...args: Parameters<typeof real.fetchScheduledMaintenances>) =>
       real.fetchScheduledMaintenances(...args),
+  );
+  _mockFetchUpcomingScheduledMaintenances.mockImplementation(
+    (...args: Parameters<typeof real.fetchUpcomingScheduledMaintenances>) =>
+      real.fetchUpcomingScheduledMaintenances(...args),
+  );
+  _mockFetchActiveScheduledMaintenances.mockImplementation(
+    (...args: Parameters<typeof real.fetchActiveScheduledMaintenances>) =>
+      real.fetchActiveScheduledMaintenances(...args),
   );
   _mockFetchHistory.mockImplementation((...args: Parameters<typeof real.fetchHistory>) =>
     real.fetchHistory(...args),
@@ -276,13 +303,13 @@ describe('devopsGetIncidents', () => {
   });
 
   it('filters to active incidents only', async () => {
-    const { _mockFetchIncidents } = (await import(
+    const { _mockFetchUnresolvedIncidents } = (await import(
       '@/services/statuspage/statuspage-service.js'
     )) as unknown as {
-      _mockFetchIncidents: ReturnType<typeof vi.fn>;
+      _mockFetchUnresolvedIncidents: ReturnType<typeof vi.fn>;
     };
-    // Only resolved incident — active filter should return empty
-    _mockFetchIncidents.mockResolvedValue({ data: RESOLVED_INCIDENT, cached: false });
+    // Only a resolved incident in the feed — defense-in-depth active filter returns empty.
+    _mockFetchUnresolvedIncidents.mockResolvedValue({ data: RESOLVED_INCIDENT, cached: false });
 
     const ctx = createMockContext({ errors: devopsGetIncidents.errors });
     const input = devopsGetIncidents.input.parse({ vendor: 'github', filter: 'active' });
@@ -770,6 +797,7 @@ describe('devopsGetIncidents', () => {
   it('format omits the duration when duration_minutes is null', () => {
     const result = {
       vendor: 'github',
+      slug: 'github',
       name: 'GitHub',
       incidents: [
         {
@@ -803,6 +831,7 @@ describe('devopsGetIncidents', () => {
   it('format states an empty result without guessing a follow-up filter (#17, #34)', () => {
     const result = {
       vendor: 'github',
+      slug: 'github',
       name: 'GitHub',
       incidents: [],
       total_returned: 0,
@@ -949,7 +978,10 @@ describe('devopsGetIncidents', () => {
     async function mocks() {
       return (await import('@/services/statuspage/statuspage-service.js')) as unknown as {
         _mockFetchIncidents: ReturnType<typeof vi.fn>;
+        _mockFetchUnresolvedIncidents: ReturnType<typeof vi.fn>;
         _mockFetchScheduledMaintenances: ReturnType<typeof vi.fn>;
+        _mockFetchUpcomingScheduledMaintenances: ReturnType<typeof vi.fn>;
+        _mockFetchActiveScheduledMaintenances: ReturnType<typeof vi.fn>;
         _mockFetchHistory: ReturnType<typeof vi.fn>;
         _mockFetchSummary: ReturnType<typeof vi.fn>;
       };
@@ -969,17 +1001,33 @@ describe('devopsGetIncidents', () => {
     /**
      * Twilio's page: its 50 recorded incidents (so its incident feed is at its ceiling too,
      * unless `incidents` says otherwise), `list` as its maintenance feed, its component table,
-     * and a history archive of empty quarters.
+     * empty secondary feeds by default, and a history archive of empty quarters.
      */
-    async function serve(list: Window[], incidents = 50) {
+    async function serve(
+      list: Window[],
+      incidents = 50,
+      secondary: { upcoming?: Window[]; active?: Window[] } = {},
+    ) {
       const m = await mocks();
       const feed = fixture('twilio-incidents.json') as StatuspageIncidentsResponse;
       m._mockFetchIncidents.mockResolvedValue({
         data: { ...feed, incidents: feed.incidents.slice(0, incidents) },
         cached: false,
       });
+      m._mockFetchUnresolvedIncidents.mockResolvedValue({
+        data: { page: feed.page, incidents: [] },
+        cached: false,
+      });
       m._mockFetchScheduledMaintenances.mockResolvedValue({
         data: { page: capture().page, scheduled_maintenances: list },
+        cached: false,
+      });
+      m._mockFetchUpcomingScheduledMaintenances.mockResolvedValue({
+        data: { page: capture().page, scheduled_maintenances: secondary.upcoming ?? [] },
+        cached: false,
+      });
+      m._mockFetchActiveScheduledMaintenances.mockResolvedValue({
+        data: { page: capture().page, scheduled_maintenances: secondary.active ?? [] },
         cached: false,
       });
       m._mockFetchSummary.mockResolvedValue({
@@ -1160,9 +1208,12 @@ describe('devopsGetIncidents', () => {
         expect(page.payload.notice ?? '').not.toContain('scheduled-maintenance feed');
       });
 
-      it('keeps it when the earliest window starts after the call: the archive holds no upcoming window', async () => {
+      it('keeps it when the earliest window starts after the call and upcoming.json does not bridge the gap: the archive holds no upcoming window', async () => {
         vi.setSystemTime(new Date('2026-11-20T00:00:00Z'));
-        const m = await serve(windows());
+        const list = windows();
+        // A non-overlapping upcoming window leaves a gap before primary's 2026-11-24 start.
+        const earlier = { ...list[0]!, id: 'earlier-gap', scheduled_for: '2026-11-21T00:00:00Z' };
+        const m = await serve(list, 50, { upcoming: [earlier] });
         const page = await call({ vendor: 'twilio', since: '2026-11-01', limit: 50 });
 
         expect(m._mockFetchHistory).toHaveBeenCalledTimes(1);
@@ -1270,15 +1321,17 @@ describe('devopsGetIncidents', () => {
       expect(scoped.payload.notice!.split(TWILIO)).toHaveLength(2);
     });
 
-    it('says upcoming windows are left out too when every window returned is still ahead', async () => {
+    it('says upcoming windows are left out too when every window returned is still ahead and upcoming.json does not overlap primary', async () => {
       vi.setSystemTime(new Date('2026-11-20T00:00:00Z'));
-      await serve(windows());
+      const list = windows();
+      const earlier = { ...list[0]!, id: 'earlier-gap', scheduled_for: '2026-11-21T00:00:00Z' };
+      await serve(list, 50, { upcoming: [earlier] });
       const page = await call({ vendor: 'twilio', filter: 'scheduled', limit: 50 });
 
       expect(page.payload).toMatchObject({
         maintenanceCeiling: 50,
         notice:
-          'The vendor\'s scheduled-maintenance feed returns at most 50 windows per fetch, the most recent by start, and offers no pagination, so windows starting before the earliest one it returned, which starts on 2026-11-24, are not reachable at any offset, upcoming ones included; filter: "all" with since reads the completed ones from the status page\'s history archive, 24 months back at most, where the page publishes one, and https://status.twilio.com lists the rest.',
+          'Showing incidents 1–50 of 51. Call again with offset: 50 for the next page, or narrow with filter, since, until, or match. The vendor\'s scheduled-maintenance feed returns at most 50 windows per fetch, the most recent by start, and offers no pagination, so windows starting before the earliest one it returned, which starts on 2026-11-24, are not reachable at any offset, upcoming ones included; filter: "all" with since reads the completed ones from the status page\'s history archive, 24 months back at most, where the page publishes one, and https://status.twilio.com lists the rest.',
       });
     });
 
@@ -1353,13 +1406,16 @@ describe('devopsGetIncidents', () => {
     });
 
     it('never recommends the filter that was just used (#34)', async () => {
-      const { _mockFetchIncidents } = (await import(
+      const { _mockFetchUnresolvedIncidents } = (await import(
         '@/services/statuspage/statuspage-service.js'
       )) as unknown as {
-        _mockFetchIncidents: ReturnType<typeof vi.fn>;
+        _mockFetchUnresolvedIncidents: ReturnType<typeof vi.fn>;
       };
-      // Only a resolved incident, so the active filter matches nothing.
-      _mockFetchIncidents.mockResolvedValue({ data: RESOLVED_INCIDENT, cached: false });
+      // Empty unresolved feed, so the active filter matches nothing.
+      _mockFetchUnresolvedIncidents.mockResolvedValue({
+        data: { ...RESOLVED_INCIDENT, incidents: [] },
+        cached: false,
+      });
 
       const ctx = createMockContext({ errors: devopsGetIncidents.errors });
       const result = await devopsGetIncidents.handler(
@@ -1659,12 +1715,17 @@ describe('devopsGetIncidents', () => {
      * endpoints requested and every normalized value, pinned so an opt-in addition
      * cannot move them.
      */
-    it('filter all requests the two v2 endpoints and normalizes recorded records', async () => {
+    it('filter all requests the v2 endpoints and normalizes recorded records', async () => {
       await useRealStatuspageService();
+      const twilioInc = fixture('twilio-incidents.json') as StatuspageIncidentsResponse;
       http.route(
         {
           match: 'https://status.twilio.com/api/v2/incidents.json',
-          respond: () => Response.json(fixture('twilio-incidents.json')),
+          respond: () => Response.json(twilioInc),
+        },
+        {
+          match: 'https://status.twilio.com/api/v2/incidents/unresolved.json',
+          respond: () => Response.json({ page: twilioInc.page, incidents: [] }),
         },
         {
           match: 'https://status.twilio.com/api/v2/scheduled-maintenances.json',
@@ -1685,6 +1746,7 @@ describe('devopsGetIncidents', () => {
 
       expect(http.calls.map((c) => c.request.url).sort()).toEqual([
         'https://status.twilio.com/api/v2/incidents.json',
+        'https://status.twilio.com/api/v2/incidents/unresolved.json',
         'https://status.twilio.com/api/v2/scheduled-maintenances.json',
       ]);
       expect(result.total_returned).toBe(50);
@@ -1806,6 +1868,7 @@ describe('devopsGetIncidents', () => {
   it('formats output with vendor, id, and created_at', async () => {
     const result = {
       vendor: 'github',
+      slug: 'github',
       name: 'GitHub',
       incidents: [
         {
@@ -1874,6 +1937,7 @@ describe('devopsGetIncidents', () => {
     function result() {
       return {
         vendor: 'example',
+        slug: 'example',
         name: 'Example',
         incidents: [
           {
@@ -2698,7 +2762,7 @@ describe('devopsGetIncidents', () => {
       const input = devopsGetIncidents.input.parse({ vendor: RAW, filter: 'active' });
       await expect(devopsGetIncidents.handler(input, ctx)).rejects.toMatchObject({
         code: JsonRpcErrorCode.NotFound,
-        message: `${RAW} serves no Atlassian Statuspage API at that base: ${RAW}/api/v2/incidents.json answered JSON without the Statuspage fields. ${RECOVERY}`,
+        message: `${RAW} serves no Atlassian Statuspage API at that base: ${RAW}/api/v2/incidents/unresolved.json answered JSON without the Statuspage fields. ${RECOVERY}`,
         data: { reason: 'statuspage_not_found' },
       });
     });
@@ -2926,7 +2990,7 @@ describe('devopsGetIncidents', () => {
 
       expect(result.structuredContent).toMatchObject({
         error: {
-          message: 'HTTP 503 from https://status.creds.example/api/v2/incidents.json',
+          message: 'HTTP 503 from https://status.creds.example/api/v2/incidents/unresolved.json',
           data: { reason: 'statuspage_unavailable' },
         },
       });
@@ -2988,8 +3052,13 @@ describe('devopsGetIncidents', () => {
     function routeGithub(
       pages: Record<number, (req: Request) => Response | Promise<Response>> = {},
     ) {
+      const ghInc = fixture('github-incidents.json') as StatuspageIncidentsResponse;
       http.route(
-        { match: `${GITHUB}/api/v2/incidents.json`, respond: json('github-incidents.json') },
+        { match: `${GITHUB}/api/v2/incidents.json`, respond: () => Response.json(ghInc) },
+        {
+          match: `${GITHUB}/api/v2/incidents/unresolved.json`,
+          respond: () => Response.json({ page: ghInc.page, incidents: [] }),
+        },
         {
           match: `${GITHUB}/api/v2/scheduled-maintenances.json`,
           respond: json('github-scheduled-maintenances.json'),
@@ -3005,8 +3074,13 @@ describe('devopsGetIncidents', () => {
 
     const TWILIO = 'https://status.twilio.com';
     function routeTwilio() {
+      const twInc = fixture('twilio-incidents.json') as StatuspageIncidentsResponse;
       http.route(
-        { match: `${TWILIO}/api/v2/incidents.json`, respond: json('twilio-incidents.json') },
+        { match: `${TWILIO}/api/v2/incidents.json`, respond: () => Response.json(twInc) },
+        {
+          match: `${TWILIO}/api/v2/incidents/unresolved.json`,
+          respond: () => Response.json({ page: twInc.page, incidents: [] }),
+        },
         {
           match: `${TWILIO}/api/v2/scheduled-maintenances.json`,
           respond: json('twilio-scheduled-maintenances.json'),
@@ -3219,9 +3293,14 @@ describe('devopsGetIncidents', () => {
       type Feed = { incidents: Array<{ id: string; components: unknown[] }> };
 
       function routeSendgrid(feed: Feed) {
+        const page = (fixture('twilio-incidents.json') as StatuspageIncidentsResponse).page;
         http.route(
           { match: `${TWILIO}/api/v2/summary.json`, respond: () => Response.json(twilioSummary()) },
           { match: `${TWILIO}/api/v2/incidents.json`, respond: () => Response.json(feed) },
+          {
+            match: `${TWILIO}/api/v2/incidents/unresolved.json`,
+            respond: () => Response.json({ page, incidents: [] }),
+          },
           {
             match: `${TWILIO}/api/v2/scheduled-maintenances.json`,
             respond: json('twilio-scheduled-maintenances.json'),
@@ -3357,11 +3436,20 @@ describe('devopsGetIncidents', () => {
         expect(until.structured.notice?.endsWith(SINCE_CEILING)).toBe(true);
       });
 
-      it('keeps the status-page pointer under a filter that rejects since', async () => {
-        routeGithub();
+      it('keeps the status-page pointer under a filter that rejects since (fallback when unresolved.json is 404)', async () => {
+        http.route(
+          {
+            match: `${GITHUB}/api/v2/incidents/unresolved.json`,
+            respond: () => new Response(null, { status: 404 }),
+          },
+          {
+            match: `${GITHUB}/api/v2/incidents.json`,
+            respond: json('github-incidents.json'),
+          },
+        );
         const { structured } = await call({ vendor: 'github', filter: 'active' });
 
-        // Every recorded GitHub incident is resolved, so "active" is empty; the ceiling still binds.
+        // Fallback reads incidents.json (all 50 resolved), so "active" is empty and the ceiling binds.
         expect(structured.upstreamCeiling).toBe(50);
         expect(structured.notice?.endsWith(pageCeiling(GITHUB))).toBe(true);
         expect(structured.notice).not.toContain('since');
@@ -3884,8 +3972,13 @@ describe('devopsGetIncidents', () => {
       function routeGithubBeyondFloor(
         pages: Record<number, (req: Request) => Response | Promise<Response>> = {},
       ) {
+        const ghInc = fixture('github-incidents.json') as StatuspageIncidentsResponse;
         http.route(
-          { match: `${GITHUB}/api/v2/incidents.json`, respond: json('github-incidents.json') },
+          { match: `${GITHUB}/api/v2/incidents.json`, respond: () => Response.json(ghInc) },
+          {
+            match: `${GITHUB}/api/v2/incidents/unresolved.json`,
+            respond: () => Response.json({ page: ghInc.page, incidents: [] }),
+          },
           { match: `${GITHUB}/api/v2/scheduled-maintenances.json`, respond: json(MAINTENANCES) },
         );
         for (let page = 1; page <= 9; page++) {
@@ -4774,12 +4867,17 @@ describe('devopsGetIncidents', () => {
               ? { ...m, components: [smtp], scheduled_for: '2026-09-09T18:00:00.000-07:00' }
               : m,
           );
+          const page = (fixture('twilio-incidents.json') as StatuspageIncidentsResponse).page;
           http.route(
             {
               match: `${TWILIO}/api/v2/summary.json`,
               respond: () => Response.json(TWILIO_SUMMARY),
             },
             { match: `${TWILIO}/api/v2/incidents.json`, respond: () => Response.json(feed) },
+            {
+              match: `${TWILIO}/api/v2/incidents/unresolved.json`,
+              respond: () => Response.json({ page, incidents: [] }),
+            },
             {
               match: `${TWILIO}/api/v2/scheduled-maintenances.json`,
               respond: () => Response.json(maintenances),
@@ -4912,10 +5010,15 @@ describe('devopsGetIncidents', () => {
           };
           // rn73nh540rz6 started 2026-09-23; Twilio's whole feed starts at g88dj9p99bqh, 2026-09-16.
           feed.incidents[3] = { ...feed.incidents[3]!, components: [smtp] };
+          const page = (fixture('twilio-incidents.json') as StatuspageIncidentsResponse).page;
           const route = () =>
             http.route(
               { match: `${TWILIO}/api/v2/summary.json`, respond: () => Response.json(summary) },
               { match: `${TWILIO}/api/v2/incidents.json`, respond: () => Response.json(feed) },
+              {
+                match: `${TWILIO}/api/v2/incidents/unresolved.json`,
+                respond: () => Response.json({ page, incidents: [] }),
+              },
               {
                 match: `${TWILIO}/api/v2/scheduled-maintenances.json`,
                 respond: json('twilio-scheduled-maintenances.json'),
@@ -5078,9 +5181,10 @@ describe('devopsGetIncidents', () => {
       {
         backend: 'statuspage',
         vendor: 'github',
-        feed: 'https://www.githubstatus.com/api/v2/incidents.json',
+        feed: 'https://www.githubstatus.com/api/v2/incidents/unresolved.json',
         body: () => Response.json({ ...RESOLVED_INCIDENT, incidents: [] }),
-        notice: scheduledOnly('GitHub'),
+        notice:
+          'No incidents matched filter "active" for GitHub. Try filter: "all" or "resolved" or "scheduled".',
       },
       {
         backend: 'statusio',
@@ -5206,18 +5310,37 @@ describe('devopsGetIncidents', () => {
       ) as Feed;
 
     async function serve(feed: Feed) {
-      const { _mockFetchIncidents, _mockFetchScheduledMaintenances } = (await import(
-        '@/services/statuspage/statuspage-service.js'
-      )) as unknown as {
+      const {
+        _mockFetchIncidents,
+        _mockFetchUnresolvedIncidents,
+        _mockFetchScheduledMaintenances,
+        _mockFetchUpcomingScheduledMaintenances,
+        _mockFetchActiveScheduledMaintenances,
+      } = (await import('@/services/statuspage/statuspage-service.js')) as unknown as {
         _mockFetchIncidents: ReturnType<typeof vi.fn>;
+        _mockFetchUnresolvedIncidents: ReturnType<typeof vi.fn>;
         _mockFetchScheduledMaintenances: ReturnType<typeof vi.fn>;
+        _mockFetchUpcomingScheduledMaintenances: ReturnType<typeof vi.fn>;
+        _mockFetchActiveScheduledMaintenances: ReturnType<typeof vi.fn>;
       };
       _mockFetchIncidents.mockResolvedValue({
         data: { page: feed.page, incidents: feed.incidents },
         cached: false,
       });
+      _mockFetchUnresolvedIncidents.mockResolvedValue({
+        data: { page: feed.page, incidents: [] },
+        cached: false,
+      });
       _mockFetchScheduledMaintenances.mockResolvedValue({
         data: { page: feed.page, scheduled_maintenances: feed.scheduled_maintenances ?? [] },
+        cached: false,
+      });
+      _mockFetchUpcomingScheduledMaintenances.mockResolvedValue({
+        data: { page: feed.page, scheduled_maintenances: [] },
+        cached: false,
+      });
+      _mockFetchActiveScheduledMaintenances.mockResolvedValue({
+        data: { page: feed.page, scheduled_maintenances: [] },
         cached: false,
       });
     }
@@ -5879,12 +6002,12 @@ describe('devopsGetIncidents', () => {
 
   it('names the backends whose scheduled filter lists completed maintenance windows (#85, #98)', () => {
     const filter = devopsGetIncidents.input.shape.filter.description ?? '';
-    // Statuspage's list holds the 50 most recent windows by start (#106).
+    // Statuspage's list holds the 50 most recent windows by start and merges upcoming/active when full (#106, #109).
     expect(filter).toContain(
-      'scheduled: only maintenance windows — upcoming and in-progress ones, plus completed ones on Atlassian Statuspage (the 50 most recent windows by start; maintenanceCeiling marks a list at that cap), incident.io ("fly-io", "supabase"), Firehydrant ("redis-cloud"), and Datadog ("datadog", "datadog-eu1") vendors; Status.io vendors ("gitlab", "neon") list upcoming and in-progress windows only.',
+      'scheduled: only maintenance windows — upcoming and in-progress ones, plus completed ones on Atlassian Statuspage (the 50 most recent windows by start, with upcoming and active feeds merged and ordered active first, then upcoming soonest-first, then completed newest-first when the list hits 50; maintenanceCeiling marks a list at that cap), incident.io ("fly-io", "supabase"), Firehydrant ("redis-cloud"), and Datadog ("datadog", "datadog-eu1") vendors; Status.io vendors ("gitlab", "neon") list upcoming and in-progress windows only.',
     );
     expect(devopsGetIncidents.description).toContain(
-      'maintenanceCeiling does the same for maintenance windows, which Atlassian Statuspage vendors list 50 at most, the most recent by start.',
+      'maintenanceCeiling does the same for maintenance windows, which Atlassian Statuspage vendors list 50 at most, the most recent by start; when that list hits 50, this tool also merges the upcoming and active maintenance feeds (ordered active first, then upcoming soonest-first, then completed newest-first under filter "scheduled").',
     );
     expect(devopsGetIncidents.description).toContain(
       'or maintenance windows: upcoming and in-progress ones, plus completed ones on Atlassian Statuspage, incident.io, Firehydrant, and Datadog vendors (Status.io vendors list upcoming and in-progress only).',
@@ -6436,12 +6559,20 @@ describe('empty active or resolved when the call read no incident (#101)', () =>
       ) as { components: Array<{ id: string; name: string }> };
     type Maintenances = { scheduled_maintenances: Array<{ id: string; components: unknown[] }> };
 
-    function route(maintenances: Maintenances) {
+    function route(maintenances: Maintenances, unresolved404 = false) {
+      const page = (fixture('twilio-incidents.json') as StatuspageIncidentsResponse).page;
       http.route(
         { match: `${TWILIO}/api/v2/summary.json`, respond: () => Response.json(summary()) },
         {
           match: `${TWILIO}/api/v2/incidents.json`,
           respond: () => Response.json(fixture('twilio-incidents.json')),
+        },
+        {
+          match: `${TWILIO}/api/v2/incidents/unresolved.json`,
+          respond: () =>
+            unresolved404
+              ? new Response(null, { status: 404 })
+              : Response.json({ page, incidents: [] }),
         },
         {
           match: `${TWILIO}/api/v2/scheduled-maintenances.json`,
@@ -6456,7 +6587,7 @@ describe('empty active or resolved when the call read no incident (#101)', () =>
       ['with', true],
       ['without', false],
     ])(
-      'active and resolved point at scheduled alone, %s an in-scope window',
+      'resolved (and active on 404 fallback) point at scheduled alone, %s an in-scope window',
       async (_l, inScope) => {
         const maintenances = fixture('twilio-scheduled-maintenances.json') as Maintenances;
         if (inScope) {
@@ -6468,16 +6599,31 @@ describe('empty active or resolved when the call read no incident (#101)', () =>
         }
         route(maintenances);
 
-        for (const filter of ['active', 'resolved']) {
-          const { structured, text } = await call({ vendor: 'sendgrid', filter });
-          expect(structured.incidents, filter).toEqual([]);
-          expect(structured.upstreamCeiling, filter).toBe(50);
-          expect(structured.notice, filter).toBe(notice);
-          expect(text.split(notice), filter).toHaveLength(2);
-          for (const named of ['"all"', '"active"', '"resolved"']) {
-            expect(structured.notice, filter).not.toContain(named);
-          }
+        // Normal active reads unresolved.json (no ceiling, still suggests all/resolved/scheduled).
+        const activeDirect = await call({ vendor: 'sendgrid', filter: 'active' });
+        expect(activeDirect.structured.incidents).toEqual([]);
+        expect(activeDirect.structured.upstreamCeiling).toBeUndefined();
+        expect(activeDirect.structured.notice).toBe(
+          'No incidents matched filter "active" for SendGrid. Try filter: "all" or "resolved" or "scheduled".',
+        );
+
+        // Resolved reads incidents.json (at Twilio's 50-record ceiling, none in SendGrid scope).
+        const resolved = await call({ vendor: 'sendgrid', filter: 'resolved' });
+        expect(resolved.structured.incidents).toEqual([]);
+        expect(resolved.structured.upstreamCeiling).toBe(50);
+        expect(resolved.structured.notice).toBe(notice);
+        expect(resolved.text.split(notice)).toHaveLength(2);
+        for (const named of ['"all"', '"active"', '"resolved"']) {
+          expect(resolved.structured.notice).not.toContain(named);
         }
+
+        // Active when unresolved.json is 404 falls back to incidents.json and keeps the same notice.
+        http.reset();
+        route(maintenances, true);
+        const activeFallback = await call({ vendor: 'sendgrid', filter: 'active' });
+        expect(activeFallback.structured.incidents).toEqual([]);
+        expect(activeFallback.structured.upstreamCeiling).toBe(50);
+        expect(activeFallback.structured.notice).toBe(notice);
 
         // The suggestion is one hop: scheduled returns the in-scope window where there is one.
         const scheduled = await call({ vendor: 'sendgrid', filter: 'scheduled' });
@@ -6793,15 +6939,30 @@ describe('devops_get_incidents: caller cancellation (#105)', () => {
     const real = new actual.StatuspageService();
     const mocks = (await import('@/services/statuspage/statuspage-service.js')) as unknown as {
       _mockFetchIncidents: ReturnType<typeof vi.fn>;
+      _mockFetchUnresolvedIncidents: ReturnType<typeof vi.fn>;
       _mockFetchScheduledMaintenances: ReturnType<typeof vi.fn>;
+      _mockFetchUpcomingScheduledMaintenances: ReturnType<typeof vi.fn>;
+      _mockFetchActiveScheduledMaintenances: ReturnType<typeof vi.fn>;
       _mockFetchHistory: ReturnType<typeof vi.fn>;
     };
     mocks._mockFetchIncidents.mockImplementation(
       (...args: Parameters<typeof real.fetchIncidents>) => real.fetchIncidents(...args),
     );
+    mocks._mockFetchUnresolvedIncidents.mockImplementation(
+      (...args: Parameters<typeof real.fetchUnresolvedIncidents>) =>
+        real.fetchUnresolvedIncidents(...args),
+    );
     mocks._mockFetchScheduledMaintenances.mockImplementation(
       (...args: Parameters<typeof real.fetchScheduledMaintenances>) =>
         real.fetchScheduledMaintenances(...args),
+    );
+    mocks._mockFetchUpcomingScheduledMaintenances.mockImplementation(
+      (...args: Parameters<typeof real.fetchUpcomingScheduledMaintenances>) =>
+        real.fetchUpcomingScheduledMaintenances(...args),
+    );
+    mocks._mockFetchActiveScheduledMaintenances.mockImplementation(
+      (...args: Parameters<typeof real.fetchActiveScheduledMaintenances>) =>
+        real.fetchActiveScheduledMaintenances(...args),
     );
     mocks._mockFetchHistory.mockImplementation((...args: Parameters<typeof real.fetchHistory>) =>
       real.fetchHistory(...args),
@@ -6844,11 +7005,16 @@ describe('devops_get_incidents: caller cancellation (#105)', () => {
   }
 
   function routeGithub(abortAt: (url: string) => boolean) {
+    const ghInc = fixture('github-incidents.json') as StatuspageIncidentsResponse;
     http.route(
       {
         match: `${GITHUB}/api/v2/incidents.json`,
+        respond: (request) => answer(request, ghInc, abortAt(request.url)),
+      },
+      {
+        match: `${GITHUB}/api/v2/incidents/unresolved.json`,
         respond: (request) =>
-          answer(request, fixture('github-incidents.json'), abortAt(request.url)),
+          answer(request, { page: ghInc.page, incidents: [] }, abortAt(request.url)),
       },
       {
         match: `${GITHUB}/api/v2/scheduled-maintenances.json`,
@@ -7001,5 +7167,1330 @@ describe('devops_get_incidents: caller cancellation (#105)', () => {
       error: { code: JsonRpcErrorCode.RequestCancelled, message: 'caller cancelled' },
     });
     expect(historyRequests()).toHaveLength(2);
+  });
+});
+
+/**
+ * Statuspage secondary reads (#109, #113):
+ * - #113: `filter: "active"` reads `/api/v2/incidents/unresolved.json` directly (falling back
+ *   to `incidents.json` only on 404/410); `filter: "all"` merges `unresolved.json` when
+ *   unscoped `incidents.json` hits 50.
+ * - #109: `filter: "scheduled"` and `filter: "all"` fetch `upcoming.json` and `active.json`
+ *   in parallel when unscoped `scheduled-maintenances.json` hits 50 windows, merge by id,
+ *   and reconcile `maintenanceCeiling` via `upcomingCovered`.
+ *
+ * Every case runs the real StatuspageService and status-dispatch layer down to a strict
+ * fetch mock, using live captures from Cloudflare, Twilio, GitHub, and raw incident.io URLs.
+ */
+describe('Statuspage unresolved incidents (#113) and full maintenance lists (#109)', () => {
+  const http = createFetchMock();
+  const CLOUDFLARE = 'https://www.cloudflarestatus.com';
+  const GITHUB = 'https://www.githubstatus.com';
+  const TWILIO = 'https://status.twilio.com';
+
+  const twilioSummary = () =>
+    JSON.parse(
+      readFileSync(
+        new URL(
+          '../../../services/status-adapters/fixtures/statuspage-twilio-summary.json',
+          import.meta.url,
+        ),
+        'utf-8',
+      ),
+    ) as {
+      page: StatuspageIncidentsResponse['page'];
+      components: Array<{ id: string; name: string; status: string; group_id?: string | null }>;
+    };
+
+  /** Live capture from https://www.cloudflarestatus.com/api/v2/incidents/unresolved.json (2026-12-13). */
+  const CLOUDFLARE_UNRESOLVED_CAPTURE: StatuspageIncidentsResponse = {
+    page: {
+      id: 'yh6f0r4529hb',
+      name: 'Cloudflare Status',
+      url: CLOUDFLARE,
+      time_zone: 'Etc/UTC',
+      updated_at: '2026-12-13T17:15:20.444Z',
+    },
+    incidents: [
+      {
+        id: '0ocqieaifg7h',
+        name: 'Changes to Cloudflare Workers are not producing Event Subscription events',
+        status: 'identified',
+        created_at: '2026-11-10T01:53:58.905Z',
+        monitoring_at: null,
+        resolved_at: null,
+        impact: 'minor',
+        shortlink: 'https://www.cloudflarestatus.com/incidents/0ocqieaifg7h',
+        started_at: '2026-11-10T01:53:58.905Z',
+        page_id: 'yh6f0r4529hb',
+        incident_updates: [
+          {
+            id: 'tsd2wb2nx1mq',
+            status: 'identified',
+            body: 'The issue has been identified and a fix is being implemented.',
+            created_at: '2026-11-11T05:05:06.331Z',
+            display_at: '2026-11-11T05:05:06.331Z',
+            affected_components: null,
+          },
+          {
+            id: 'rxfxlvk6bnk3',
+            status: 'investigating',
+            body: 'Changes to Cloudflare Workers are temporarily not producing Event Subscription events.',
+            created_at: '2026-11-10T01:53:58.905Z',
+            display_at: '2026-11-10T01:53:58.905Z',
+            affected_components: [
+              {
+                code: '57srcl8zcn7c',
+                name: 'Developer Services - Workers',
+                old_status: 'operational',
+                new_status: 'degraded_performance',
+              },
+            ],
+          },
+        ],
+        components: [
+          {
+            id: '57srcl8zcn7c',
+            name: 'Workers',
+            status: 'degraded_performance',
+            created_at: '2019-01-24T16:49:08.000Z',
+            updated_at: '2026-12-09T21:29:43.041Z',
+            position: 1,
+            description: null,
+            showcase: false,
+            group_id: '1km35smx8p41',
+            group: false,
+            only_show_if_degraded: false,
+          },
+        ],
+      },
+    ],
+  };
+
+  /** Live capture from https://www.cloudflarestatus.com/api/v2/scheduled-maintenances/active.json (2026-12-13). */
+  const CLOUDFLARE_ACTIVE_MAINTENANCE_CAPTURE: StatuspageScheduledMaintenancesResponse = {
+    page: CLOUDFLARE_UNRESOLVED_CAPTURE.page,
+    scheduled_maintenances: [
+      {
+        id: 'yfe6p1scre3y',
+        name: 'BBI (Bhubaneswar) on 2026-12-11',
+        status: 'in_progress',
+        created_at: '2026-12-09T19:33:21.023Z',
+        monitoring_at: null,
+        resolved_at: null,
+        impact: 'maintenance',
+        shortlink: 'https://www.cloudflarestatus.com/incidents/yfe6p1scre3y',
+        started_at: '2026-12-11T06:30:00.000Z',
+        page_id: 'yh6f0r4529hb',
+        scheduled_for: '2026-12-11T06:30:00.000Z',
+        scheduled_until: '2026-12-14T07:30:00.000Z',
+        incident_updates: [
+          {
+            id: '6p8iizpwkhfi',
+            status: 'in_progress',
+            body: 'Scheduled maintenance is currently in progress. We will provide updates as necessary.',
+            created_at: '2026-12-11T06:30:22.800Z',
+            display_at: '2026-12-11T06:30:22.800Z',
+            affected_components: [
+              {
+                code: 'cy2hswvcdlb8',
+                name: 'Asia - Bhubaneswar, India - (BBI)',
+                old_status: 'partial_outage',
+                new_status: 'under_maintenance',
+              },
+            ],
+          },
+        ],
+        components: [],
+      },
+    ],
+  };
+
+  /** Live capture from https://www.githubstatus.com/api/v2/incidents/unresolved.json (2026-12-13). */
+  const GITHUB_UNRESOLVED_EMPTY: StatuspageIncidentsResponse = {
+    page: {
+      id: 'kctbh9vrtdwd',
+      name: 'GitHub',
+      url: GITHUB,
+      time_zone: 'Etc/UTC',
+      updated_at: '2026-12-13T16:44:19.407Z',
+    },
+    incidents: [],
+  };
+
+  function makeFutureWindow(
+    index: number,
+    scheduledFor: string,
+    createdAt: string,
+  ): StatuspageScheduledMaintenancesResponse['scheduled_maintenances'][number] {
+    return {
+      id: `cf-win-${index}`,
+      name: `Datacenter maintenance #${index}`,
+      status: 'scheduled',
+      created_at: createdAt,
+      monitoring_at: null,
+      resolved_at: null,
+      impact: 'maintenance',
+      shortlink: `${CLOUDFLARE}/incidents/cf-win-${index}`,
+      started_at: scheduledFor,
+      page_id: 'yh6f0r4529hb',
+      scheduled_for: scheduledFor,
+      scheduled_until: scheduledFor,
+      incident_updates: [
+        {
+          id: `cf-win-u-${index}`,
+          status: 'scheduled',
+          body: `Planned window ${index}.`,
+          created_at: createdAt,
+          display_at: createdAt,
+          affected_components: null,
+        },
+      ],
+      components: [],
+    };
+  }
+
+  /** 50 all-future primary windows: 2026-12-16 .. 2026-12-25 (furthest-out first). */
+  function future50() {
+    return Array.from({ length: 50 }, (_, idx) => {
+      const day = 16 + Math.floor(idx / 5);
+      const hour = String((idx % 5) * 4).padStart(2, '0');
+      const start = `2026-12-${String(day).padStart(2, '0')}T${hour}:00:00.000Z`;
+      return makeFutureWindow(50 - idx, start, '2026-12-05T00:00:00.000Z');
+    });
+  }
+
+  beforeEach(async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-12-13T17:15:00Z'));
+    http.reset();
+    http.install();
+    await useRealStatuspageService();
+  });
+
+  afterEach(() => {
+    http.restore();
+    vi.useRealTimers();
+  });
+
+  const requested = () => http.calls.map((c) => c.request.url);
+
+  async function call(args: Record<string, unknown>) {
+    const result = await runToolContract(devopsGetIncidents, args as never);
+    const text = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+    return {
+      result,
+      payload: result.structuredContent as {
+        incidents: Array<{
+          id: string;
+          status: string;
+          impact: string;
+          source: string;
+          scheduled_for: string | null;
+        }>;
+        total_returned: number;
+        upstreamCeiling?: number;
+        maintenanceCeiling?: number;
+        notice?: string;
+        nextOffset?: number;
+      },
+      text,
+    };
+  }
+
+  it('characterization: filter "resolved" and < 50 maintenances never call secondary endpoints', async () => {
+    const githubMaint = fixture(
+      'github-scheduled-maintenances-20261014.json',
+    ) as StatuspageScheduledMaintenancesResponse;
+    expect(githubMaint.scheduled_maintenances).toHaveLength(34);
+    const routeGithub = () =>
+      http.route(
+        {
+          match: `${GITHUB}/api/v2/incidents.json`,
+          respond: () => Response.json(fixture('github-incidents.json')),
+        },
+        {
+          match: `${GITHUB}/api/v2/scheduled-maintenances.json`,
+          respond: () => Response.json(githubMaint),
+        },
+        {
+          match: `${GITHUB}/history.json?page=1`,
+          respond: () => Response.json({ start_time: '2026-10-01T00:00:00Z', months: [] }),
+        },
+      );
+
+    routeGithub();
+    const resolved = await call({ vendor: 'github', filter: 'resolved' });
+    expect(resolved.result.isError).toBeFalsy();
+    expect(requested()).toEqual([`${GITHUB}/api/v2/incidents.json`]);
+
+    http.reset();
+    routeGithub();
+    const resolvedSince = await call({
+      vendor: 'github',
+      filter: 'resolved',
+      since: '2026-12-01',
+    });
+    expect(resolvedSince.result.isError).toBeFalsy();
+    expect(requested().some((u) => /unresolved|upcoming|active\.json/.test(u))).toBe(false);
+
+    http.reset();
+    http.route({
+      match: `${GITHUB}/api/v2/scheduled-maintenances.json`,
+      respond: () => Response.json(githubMaint),
+    });
+    const scheduledShort = await call({ vendor: 'github', filter: 'scheduled', limit: 50 });
+    expect(scheduledShort.result.isError).toBeFalsy();
+    expect(scheduledShort.payload.total_returned).toBe(34);
+    expect(requested()).toEqual([`${GITHUB}/api/v2/scheduled-maintenances.json`]);
+  });
+
+  it('repro #113: returns open Cloudflare incident older than the 50-incident window under active and all', async () => {
+    const cfInc = fixture('cloudflare-incidents.json') as StatuspageIncidentsResponse;
+    expect(cfInc.incidents).toHaveLength(50);
+    expect(cfInc.incidents.some((i) => i.id === '0ocqieaifg7h')).toBe(false);
+    const routeCf = () =>
+      http.route(
+        {
+          match: `${CLOUDFLARE}/api/v2/incidents.json`,
+          respond: () => Response.json(cfInc),
+        },
+        {
+          match: `${CLOUDFLARE}/api/v2/incidents/unresolved.json`,
+          respond: () => Response.json(CLOUDFLARE_UNRESOLVED_CAPTURE),
+        },
+        {
+          match: `${CLOUDFLARE}/api/v2/scheduled-maintenances.json`,
+          respond: () =>
+            Response.json({ page: CLOUDFLARE_UNRESOLVED_CAPTURE.page, scheduled_maintenances: [] }),
+        },
+      );
+
+    routeCf();
+    const active = await call({ vendor: 'cloudflare', filter: 'active', limit: 50 });
+    expect(active.result.isError).toBeFalsy();
+    expect(active.payload.incidents.map((i) => i.id)).toEqual(['0ocqieaifg7h']);
+    expect(active.payload).not.toHaveProperty('upstreamCeiling');
+    expect(requested()).toEqual([`${CLOUDFLARE}/api/v2/incidents/unresolved.json`]);
+
+    http.reset();
+    routeCf();
+    const all = await call({ vendor: 'cloudflare', filter: 'all', limit: 50 });
+    expect(all.result.isError).toBeFalsy();
+    expect(all.payload.incidents.some((i) => i.id === '0ocqieaifg7h')).toBe(true);
+    expect(all.payload.upstreamCeiling).toBe(50);
+  });
+
+  it('repro #113: empty unresolved.json under active suggests all, resolved, and scheduled without upstreamCeiling', async () => {
+    http.route({
+      match: `${GITHUB}/api/v2/incidents/unresolved.json`,
+      respond: () => Response.json(GITHUB_UNRESOLVED_EMPTY),
+    });
+
+    const active = await call({ vendor: 'github', filter: 'active' });
+    expect(active.result.isError).toBeFalsy();
+    expect(active.payload.incidents).toEqual([]);
+    expect(active.payload).not.toHaveProperty('upstreamCeiling');
+    expect(active.payload.notice).toBe(
+      'No incidents matched filter "active" for GitHub. Try filter: "all" or "resolved" or "scheduled".',
+    );
+    expect(active.payload.notice).not.toContain('currently lists no incidents');
+  });
+
+  it('repro #109: merges active and soonest upcoming windows when 50-window primary list drops them', async () => {
+    const primaryWindows = future50();
+    const soonest = makeFutureWindow(0, '2026-12-14T07:00:00.000Z', '2026-12-13T17:00:00.000Z');
+    // upcoming.json contains the dropped soonest window plus an overlap with primary[0].
+    const upcomingWindows = [soonest, primaryWindows[0]!];
+
+    http.route(
+      {
+        match: `${CLOUDFLARE}/api/v2/incidents.json`,
+        respond: () => Response.json({ page: CLOUDFLARE_UNRESOLVED_CAPTURE.page, incidents: [] }),
+      },
+      {
+        match: `${CLOUDFLARE}/api/v2/scheduled-maintenances.json`,
+        respond: () =>
+          Response.json({
+            page: CLOUDFLARE_UNRESOLVED_CAPTURE.page,
+            scheduled_maintenances: primaryWindows,
+          }),
+      },
+      {
+        match: `${CLOUDFLARE}/api/v2/scheduled-maintenances/upcoming.json`,
+        respond: () =>
+          Response.json({
+            page: CLOUDFLARE_UNRESOLVED_CAPTURE.page,
+            scheduled_maintenances: upcomingWindows,
+          }),
+      },
+      {
+        match: `${CLOUDFLARE}/api/v2/scheduled-maintenances/active.json`,
+        respond: () => Response.json(CLOUDFLARE_ACTIVE_MAINTENANCE_CAPTURE),
+      },
+    );
+
+    const scheduled10 = await call({ vendor: 'cloudflare', filter: 'scheduled', limit: 10 });
+    expect(scheduled10.result.isError).toBeFalsy();
+    expect(scheduled10.payload.incidents[0]!.id).toBe('yfe6p1scre3y');
+    expect(scheduled10.payload.incidents[1]!.id).toBe('cf-win-0');
+    expect(scheduled10.payload.maintenanceCeiling).toBe(50);
+    expect(scheduled10.payload.notice).not.toContain('upcoming ones included');
+
+    const all50 = await call({ vendor: 'cloudflare', filter: 'all', limit: 50 });
+    expect(all50.result.isError).toBeFalsy();
+    const allIds = all50.payload.incidents.map((i) => i.id);
+    expect(allIds).toContain('yfe6p1scre3y');
+    expect(allIds).toContain('cf-win-0');
+    expect(all50.text).toContain('yfe6p1scre3y');
+    expect(all50.text).toContain('cf-win-0');
+  });
+
+  describe('#113 unresolved-incidents edge cases, fallback, dedup, scoping, and failures', () => {
+    const OPENAI_RAW = 'https://status.openai.com';
+
+    it('deduplicates overlapping unresolved incidents and renders both surfaces on Twilio capture', async () => {
+      const twInc = fixture('twilio-incidents.json') as StatuspageIncidentsResponse;
+      expect(twInc.incidents).toHaveLength(50);
+      const alreadyInPrimary = { ...twInc.incidents[0]!, status: 'monitoring', resolved_at: null };
+      twInc.incidents[0] = alreadyInPrimary;
+      const droppedOpen = {
+        ...CLOUDFLARE_UNRESOLVED_CAPTURE.incidents[0]!,
+        id: 'kr49sgynyhk2',
+        name: 'Twilio Voice Middle East & Africa degraded',
+        status: 'monitoring',
+        created_at: '2026-11-30T05:45:49.962-08:00',
+        started_at: '2026-11-30T05:45:49.953-08:00',
+      };
+      const routeTwilio = () =>
+        http.route(
+          { match: `${TWILIO}/api/v2/incidents.json`, respond: () => Response.json(twInc) },
+          {
+            match: `${TWILIO}/api/v2/incidents/unresolved.json`,
+            respond: () =>
+              Response.json({ page: twInc.page, incidents: [droppedOpen, alreadyInPrimary] }),
+          },
+          {
+            match: `${TWILIO}/api/v2/scheduled-maintenances.json`,
+            respond: () => Response.json({ page: twInc.page, scheduled_maintenances: [] }),
+          },
+        );
+
+      routeTwilio();
+      const active = await call({ vendor: 'twilio', filter: 'active', limit: 50 });
+      expect(active.payload.incidents.map((i) => i.id)).toEqual([
+        'kr49sgynyhk2',
+        alreadyInPrimary.id,
+      ]);
+      expect(active.payload).not.toHaveProperty('upstreamCeiling');
+      expect(active.text).toContain('kr49sgynyhk2');
+      expect(requested()).toEqual([`${TWILIO}/api/v2/incidents/unresolved.json`]);
+
+      http.reset();
+      routeTwilio();
+      const all = await call({ vendor: 'twilio', filter: 'all', limit: 50 });
+      expect(all.payload.total_returned).toBe(50);
+      expect(all.payload.nextOffset).toBe(50);
+      expect(all.payload.upstreamCeiling).toBe(50);
+      const page2 = await call({ vendor: 'twilio', filter: 'all', limit: 50, offset: 50 });
+      expect(page2.payload.total_returned).toBe(1);
+      const combinedIds = [
+        ...all.payload.incidents.map((i) => i.id),
+        ...page2.payload.incidents.map((i) => i.id),
+      ];
+      expect(combinedIds).toHaveLength(51);
+      expect(new Set(combinedIds).size).toBe(51);
+      expect(combinedIds).toContain('kr49sgynyhk2');
+    });
+
+    it('falls back to incidents.json on 404/410 for active (raw OpenAI 404 HTML + raw non-Statuspage 404)', async () => {
+      // Raw incident.io URL: unresolved.json answers 404 HTML, incidents.json answers 200 (25 records).
+      const openaiInc = {
+        page: {
+          id: 'openai',
+          name: 'OpenAI',
+          url: OPENAI_RAW,
+          time_zone: 'Etc/UTC',
+          updated_at: '2026-12-13T17:00:00Z',
+        },
+        incidents: Array.from({ length: 25 }, (_, i) => ({
+          ...CLOUDFLARE_UNRESOLVED_CAPTURE.incidents[0]!,
+          id: `oai-${i}`,
+          status: i === 0 ? 'investigating' : 'resolved',
+          resolved_at: i === 0 ? null : '2026-12-12T00:00:00Z',
+        })),
+      };
+      http.route(
+        {
+          match: `${OPENAI_RAW}/api/v2/incidents/unresolved.json`,
+          respond: () => new Response('<!DOCTYPE html><html>404</html>', { status: 404 }),
+        },
+        {
+          match: `${OPENAI_RAW}/api/v2/incidents.json`,
+          respond: () => Response.json(openaiInc),
+        },
+      );
+
+      const rawOk = await call({ vendor: OPENAI_RAW, filter: 'active' });
+      expect(rawOk.result.isError).toBeFalsy();
+      expect(rawOk.payload.incidents.map((i) => i.id)).toEqual(['oai-0']);
+      expect(rawOk.payload).not.toHaveProperty('upstreamCeiling');
+      expect(requested()).toEqual([
+        `${OPENAI_RAW}/api/v2/incidents/unresolved.json`,
+        `${OPENAI_RAW}/api/v2/incidents.json`,
+      ]);
+
+      // Raw non-Statuspage URL: both unresolved.json and incidents.json return 404 -> statuspage_not_found.
+      http.reset();
+      const deadRaw = 'https://no-statuspage.example';
+      http.route({
+        match: /no-statuspage\.example\/api\/v2\//,
+        respond: () => new Response('Not Found', { status: 404 }),
+      });
+      const rawNotFound = await runToolContract(devopsGetIncidents, {
+        vendor: deadRaw,
+        filter: 'active',
+      });
+      expect(rawNotFound.isError).toBe(true);
+      expect(rawNotFound.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.NotFound,
+          data: { reason: 'statuspage_not_found' },
+        },
+      });
+
+      // Registry vendor answering 410 on unresolved.json falls back to 50-record incidents.json with ceiling.
+      http.reset();
+      http.route(
+        {
+          match: `${GITHUB}/api/v2/incidents/unresolved.json`,
+          respond: () => new Response(null, { status: 410 }),
+        },
+        {
+          match: `${GITHUB}/api/v2/incidents.json`,
+          respond: () => Response.json(fixture('github-incidents.json')),
+        },
+      );
+      const goneFallback = await call({ vendor: 'github', filter: 'active' });
+      expect(goneFallback.payload.incidents).toEqual([]);
+      expect(goneFallback.payload.upstreamCeiling).toBe(50);
+      expect(goneFallback.payload.notice).toContain('at most 50 incidents');
+    });
+
+    it('throws statuspage_unavailable without fallback on 5xx, timeout, or bad JSON under active', async () => {
+      const cases: Array<[string, () => Response]> = [
+        ['503', () => new Response(null, { status: 503 })],
+        ['non-JSON HTML', () => new Response('<html>bad gateway</html>', { status: 200 })],
+      ];
+      for (const [label, respond] of cases) {
+        http.reset();
+        http.route({ match: `${GITHUB}/api/v2/incidents/unresolved.json`, respond });
+        const res = await runToolContract(devopsGetIncidents, {
+          vendor: 'github',
+          filter: 'active',
+        });
+        expect(res.isError, label).toBe(true);
+        expect(res.structuredContent, label).toMatchObject({
+          error: {
+            code: JsonRpcErrorCode.ServiceUnavailable,
+            data: { reason: 'statuspage_unavailable' },
+          },
+        });
+        expect(requested(), label).toEqual([`${GITHUB}/api/v2/incidents/unresolved.json`]);
+      }
+    });
+
+    it('aborts on caller cancellation under active even with a 404-shaped abort reason', async () => {
+      const caller = new AbortController();
+      const abort404 = new McpError(
+        JsonRpcErrorCode.ServiceUnavailable,
+        `HTTP 404 from ${GITHUB}/api/v2/incidents/unresolved.json`,
+        { reason: 'statuspage_unavailable', status: 404 },
+      );
+      http.route({
+        match: `${GITHUB}/api/v2/incidents/unresolved.json`,
+        respond: (req) => {
+          caller.abort(abort404);
+          return new Promise<Response>((_resolve, reject) => {
+            if (req.signal.aborted) reject(req.signal.reason);
+            else
+              req.signal.addEventListener('abort', () => reject(req.signal.reason), { once: true });
+          });
+        },
+      });
+      const ctx = createMockContext({ errors: devopsGetIncidents.errors, signal: caller.signal });
+      const err = await Promise.resolve(
+        devopsGetIncidents.handler(
+          devopsGetIncidents.input.parse({ vendor: 'github', filter: 'active' }),
+          ctx,
+        ),
+      ).catch((e: unknown) => e);
+      expect(err).toBe(abort404);
+      expect(requested()).toEqual([`${GITHUB}/api/v2/incidents/unresolved.json`]);
+    });
+
+    it('filter "all" with < 50 incidents skips unresolved.json; at 50 incidents degrades on failure', async () => {
+      const cfInc = fixture('cloudflare-incidents.json') as StatuspageIncidentsResponse;
+      http.route(
+        {
+          match: `${CLOUDFLARE}/api/v2/incidents.json`,
+          respond: () => Response.json({ ...cfInc, incidents: cfInc.incidents.slice(0, 49) }),
+        },
+        {
+          match: `${CLOUDFLARE}/api/v2/scheduled-maintenances.json`,
+          respond: () => Response.json({ page: cfInc.page, scheduled_maintenances: [] }),
+        },
+      );
+      const short = await call({ vendor: 'cloudflare', filter: 'all', limit: 50 });
+      expect(short.payload.total_returned).toBe(49);
+      expect(requested().sort()).toEqual([
+        `${CLOUDFLARE}/api/v2/incidents.json`,
+        `${CLOUDFLARE}/api/v2/scheduled-maintenances.json`,
+      ]);
+
+      // At 50 incidents: 404 degrades silently (existing ceiling notice only).
+      http.reset();
+      http.route(
+        { match: `${CLOUDFLARE}/api/v2/incidents.json`, respond: () => Response.json(cfInc) },
+        {
+          match: `${CLOUDFLARE}/api/v2/incidents/unresolved.json`,
+          respond: () => new Response(null, { status: 404 }),
+        },
+        {
+          match: `${CLOUDFLARE}/api/v2/scheduled-maintenances.json`,
+          respond: () => Response.json({ page: cfInc.page, scheduled_maintenances: [] }),
+        },
+      );
+      const degrade404 = await call({ vendor: 'cloudflare', filter: 'all', limit: 50 });
+      expect(degrade404.payload.total_returned).toBe(50);
+      expect(degrade404.payload.upstreamCeiling).toBe(50);
+      expect(degrade404.payload.notice).not.toContain('unresolved-incidents feed');
+
+      // At 50 incidents: 503 degrades to the 50 incidents AND discloses the unreadable feed on both surfaces.
+      http.reset();
+      http.route(
+        { match: `${CLOUDFLARE}/api/v2/incidents.json`, respond: () => Response.json(cfInc) },
+        {
+          match: `${CLOUDFLARE}/api/v2/incidents/unresolved.json`,
+          respond: () => new Response(null, { status: 503 }),
+        },
+        {
+          match: `${CLOUDFLARE}/api/v2/scheduled-maintenances.json`,
+          respond: () => Response.json({ page: cfInc.page, scheduled_maintenances: [] }),
+        },
+      );
+      const degrade503 = await call({ vendor: 'cloudflare', filter: 'all', limit: 50 });
+      expect(degrade503.payload.total_returned).toBe(50);
+      expect(degrade503.payload.upstreamCeiling).toBe(50);
+      expect(degrade503.payload.notice).toContain(
+        "The vendor's unresolved-incidents feed could not be read",
+      );
+      expect(degrade503.payload.notice).toContain('HTTP 503');
+      expect(degrade503.text).toContain(degrade503.payload.notice!);
+    });
+
+    it('filter "all" with since/until/match dedups merged unresolved IDs against history.json and filters them', async () => {
+      const cfInc = fixture('cloudflare-incidents.json') as StatuspageIncidentsResponse;
+      // Put 0ocqieaifg7h in history.json too: live unresolved record must win (source: "api", no duplicate).
+      http.route(
+        { match: `${CLOUDFLARE}/api/v2/incidents.json`, respond: () => Response.json(cfInc) },
+        {
+          match: `${CLOUDFLARE}/api/v2/incidents/unresolved.json`,
+          respond: () => Response.json(CLOUDFLARE_UNRESOLVED_CAPTURE),
+        },
+        {
+          match: `${CLOUDFLARE}/api/v2/scheduled-maintenances.json`,
+          respond: () => Response.json({ page: cfInc.page, scheduled_maintenances: [] }),
+        },
+        {
+          match: `${CLOUDFLARE}/history.json?page=1`,
+          respond: () =>
+            Response.json({
+              start_time: '2026-10-01T00:00:00Z',
+              months: [
+                {
+                  name: 'November',
+                  year: 2026,
+                  incidents: [
+                    {
+                      code: '0ocqieaifg7h',
+                      name: 'Duplicate archive row for Workers Event Subscription',
+                      message: 'Archive summary.',
+                      impact: 'minor',
+                      timestamp:
+                        "Nov <var data-var='date'>10</var>, <var data-var='time'>01:53</var> UTC",
+                    },
+                    {
+                      code: 'histonly1234',
+                      name: 'Workers archive-only incident',
+                      message: 'Resolved archive incident.',
+                      impact: 'minor',
+                      timestamp:
+                        "Nov <var data-var='date'>08</var>, <var data-var='time'>10:00</var> - <var data-var='time'>10:30</var> UTC",
+                    },
+                  ],
+                },
+              ],
+            }),
+        },
+      );
+
+      // Included by since/until and match: live unresolved wins over archive row, while archive-only row survives.
+      const included = await call({
+        vendor: 'cloudflare',
+        filter: 'all',
+        since: '2026-11-01',
+        until: '2026-11-15',
+        match: 'workers',
+        limit: 50,
+      });
+      const matching = included.payload.incidents.filter((i) => i.id === '0ocqieaifg7h');
+      expect(matching).toHaveLength(1);
+      expect(matching[0]!.source).toBe('api');
+      expect(matching[0]!.status).toBe('identified');
+      expect(included.payload.incidents.find((i) => i.id === 'histonly1234')).toMatchObject({
+        source: 'history',
+        status: 'resolved',
+      });
+
+      // Excluded when since is after 2026-11-10.
+      const excluded = await call({
+        vendor: 'cloudflare',
+        filter: 'all',
+        since: '2026-11-12',
+        match: 'event subscription',
+        limit: 50,
+      });
+      expect(excluded.payload.incidents.some((i) => i.id === '0ocqieaifg7h')).toBe(false);
+    });
+
+    it('sendgrid scopes unresolved.json to SendGrid components and reuses summary.json under all', async () => {
+      const summary = twilioSummary();
+      const smtp = summary.components.find((c) => c.name === 'SMTP')!;
+      const sms = summary.components.find((c) => c.name === 'SMS, Latin America')!;
+      const twInc = fixture('twilio-incidents.json') as StatuspageIncidentsResponse;
+      const sgUnresolved = {
+        ...CLOUDFLARE_UNRESOLVED_CAPTURE.incidents[0]!,
+        id: 'z7l0d6syzdkq',
+        name: 'SendGrid SMTP delays',
+        status: 'monitoring',
+        components: [smtp as never],
+      };
+      const carrierUnresolved = {
+        ...CLOUDFLARE_UNRESOLVED_CAPTURE.incidents[0]!,
+        id: 'kr49sgynyhk2',
+        name: 'Twilio Carrier SMS delays',
+        status: 'monitoring',
+        components: [sms as never],
+      };
+
+      const routeSg = () =>
+        http.route(
+          { match: `${TWILIO}/api/v2/summary.json`, respond: () => Response.json(summary) },
+          { match: `${TWILIO}/api/v2/incidents.json`, respond: () => Response.json(twInc) },
+          {
+            match: `${TWILIO}/api/v2/incidents/unresolved.json`,
+            respond: () =>
+              Response.json({ page: twInc.page, incidents: [carrierUnresolved, sgUnresolved] }),
+          },
+          {
+            match: `${TWILIO}/api/v2/scheduled-maintenances.json`,
+            respond: () => Response.json({ page: twInc.page, scheduled_maintenances: [] }),
+          },
+        );
+
+      routeSg();
+      const active = await call({ vendor: 'sendgrid', filter: 'active' });
+      expect(active.payload.incidents.map((i) => i.id)).toEqual(['z7l0d6syzdkq']);
+      expect(active.payload).not.toHaveProperty('upstreamCeiling');
+      expect(requested().filter((u) => u.endsWith('/summary.json'))).toHaveLength(1);
+
+      http.reset();
+      routeSg();
+      const all = await call({ vendor: 'sendgrid', filter: 'all', limit: 50 });
+      expect(all.payload.incidents.map((i) => i.id)).toEqual(['z7l0d6syzdkq']);
+      expect(all.payload.upstreamCeiling).toBe(50);
+      // Secondary unresolved read reuses scopeIds from primary — still only 1 summary.json request.
+      expect(requested().filter((u) => u.endsWith('/summary.json'))).toHaveLength(1);
+    });
+  });
+
+  describe('#109 full maintenance lists: ordering, request counts, upcomingCovered, failures, scoping, and history dedup', () => {
+    it('orders active (in_progress/verifying) first, upcoming soonest-first, completed/postmortem newest-first, and pages past 50', async () => {
+      const primary = future50();
+      // Replace the last 2 primary windows with completed + postmortem to test all 3 rank tiers.
+      primary[48] = {
+        ...makeFutureWindow(2, '2026-12-10T08:00:00.000Z', '2026-12-01T00:00:00.000Z'),
+        id: 'comp-older',
+        status: 'completed',
+      };
+      primary[49] = {
+        ...makeFutureWindow(1, '2026-12-12T10:00:00.000Z', '2026-12-02T00:00:00.000Z'),
+        id: 'comp-newer',
+        status: 'postmortem',
+      };
+      const soonest1 = makeFutureWindow(
+        101,
+        '2026-12-14T06:00:00.000Z',
+        '2026-12-10T00:00:00.000Z',
+      );
+      const soonest2 = makeFutureWindow(
+        102,
+        '2026-12-14T09:00:00.000Z',
+        '2026-12-10T00:00:00.000Z',
+      );
+      const verifyingWin = {
+        ...CLOUDFLARE_ACTIVE_MAINTENANCE_CAPTURE.scheduled_maintenances[0]!,
+        id: 'verifying-win',
+        status: 'verifying',
+        scheduled_for: '2026-12-12T06:30:00.000Z',
+      };
+
+      http.route(
+        {
+          match: `${CLOUDFLARE}/api/v2/scheduled-maintenances.json`,
+          respond: () =>
+            Response.json({
+              page: CLOUDFLARE_UNRESOLVED_CAPTURE.page,
+              scheduled_maintenances: primary,
+            }),
+        },
+        {
+          match: `${CLOUDFLARE}/api/v2/scheduled-maintenances/upcoming.json`,
+          respond: () =>
+            Response.json({
+              page: CLOUDFLARE_UNRESOLVED_CAPTURE.page,
+              // Include primary[0] to confirm id dedup.
+              scheduled_maintenances: [soonest2, soonest1, primary[0]!],
+            }),
+        },
+        {
+          match: `${CLOUDFLARE}/api/v2/scheduled-maintenances/active.json`,
+          respond: () =>
+            Response.json({
+              page: CLOUDFLARE_UNRESOLVED_CAPTURE.page,
+              scheduled_maintenances: [
+                verifyingWin,
+                CLOUDFLARE_ACTIVE_MAINTENANCE_CAPTURE.scheduled_maintenances[0]!,
+              ],
+            }),
+        },
+      );
+
+      // Total unique windows = 50 primary + 2 new upcoming + 2 active = 54.
+      const page1 = await call({ vendor: 'cloudflare', filter: 'scheduled', limit: 50 });
+      expect(requested().sort()).toEqual([
+        `${CLOUDFLARE}/api/v2/scheduled-maintenances.json`,
+        `${CLOUDFLARE}/api/v2/scheduled-maintenances/active.json`,
+        `${CLOUDFLARE}/api/v2/scheduled-maintenances/upcoming.json`,
+      ]);
+      expect(page1.payload.total_returned).toBe(50);
+      expect(page1.payload.nextOffset).toBe(50);
+      // Active first (earliest scheduled_for first): yfe6p1scre3y (Dec 11) before verifying-win (Dec 12).
+      expect(page1.payload.incidents.slice(0, 4).map((i) => i.id)).toEqual([
+        'yfe6p1scre3y',
+        'verifying-win',
+        'cf-win-101',
+        'cf-win-102',
+      ]);
+
+      const page2 = await call({
+        vendor: 'cloudflare',
+        filter: 'scheduled',
+        limit: 50,
+        offset: 50,
+      });
+      expect(page2.payload.total_returned).toBe(4);
+      // Completed/postmortem last, newest first: comp-newer (Dec 12) before comp-older (Dec 10).
+      expect(page2.payload.incidents.slice(-2).map((i) => i.id)).toEqual([
+        'comp-newer',
+        'comp-older',
+      ]);
+    });
+
+    it('filter "all" runs primary wave then one parallel secondary wave (5 requests total) and dedups against history.json', async () => {
+      const cfInc = fixture('cloudflare-incidents.json') as StatuspageIncidentsResponse;
+      const primary = future50();
+      const soonest = makeFutureWindow(99, '2026-12-14T07:00:00.000Z', '2026-12-13T12:00:00.000Z');
+      http.route(
+        { match: `${CLOUDFLARE}/api/v2/incidents.json`, respond: () => Response.json(cfInc) },
+        {
+          match: `${CLOUDFLARE}/api/v2/incidents/unresolved.json`,
+          respond: () => Response.json(CLOUDFLARE_UNRESOLVED_CAPTURE),
+        },
+        {
+          match: `${CLOUDFLARE}/api/v2/scheduled-maintenances.json`,
+          respond: () => Response.json({ page: cfInc.page, scheduled_maintenances: primary }),
+        },
+        {
+          match: `${CLOUDFLARE}/api/v2/scheduled-maintenances/upcoming.json`,
+          respond: () =>
+            Response.json({ page: cfInc.page, scheduled_maintenances: [soonest, primary[0]!] }),
+        },
+        {
+          match: `${CLOUDFLARE}/api/v2/scheduled-maintenances/active.json`,
+          respond: () => Response.json(CLOUDFLARE_ACTIVE_MAINTENANCE_CAPTURE),
+        },
+        {
+          match: `${CLOUDFLARE}/history.json?page=1`,
+          respond: () =>
+            Response.json({
+              start_time: '2026-10-01T00:00:00Z',
+              months: [
+                {
+                  name: 'December',
+                  year: 2026,
+                  incidents: [
+                    {
+                      code: 'yfe6p1scre3y',
+                      name: 'Duplicate history row for active maintenance',
+                      message: 'Duplicate.',
+                      impact: 'maintenance',
+                      timestamp:
+                        "Dec <var data-var='date'>11</var>, <var data-var='time'>06:30</var> UTC",
+                    },
+                    {
+                      code: 'histmaint999',
+                      name: 'Completed history maintenance',
+                      message: 'Done.',
+                      impact: 'maintenance',
+                      timestamp:
+                        "Dec <var data-var='date'>02</var>, <var data-var='time'>04:00</var> - <var data-var='time'>05:00</var> UTC",
+                    },
+                  ],
+                },
+              ],
+            }),
+        },
+      );
+
+      const noSince = await call({ vendor: 'cloudflare', filter: 'all', limit: 50 });
+      expect(requested().sort()).toEqual([
+        `${CLOUDFLARE}/api/v2/incidents.json`,
+        `${CLOUDFLARE}/api/v2/incidents/unresolved.json`,
+        `${CLOUDFLARE}/api/v2/scheduled-maintenances.json`,
+        `${CLOUDFLARE}/api/v2/scheduled-maintenances/active.json`,
+        `${CLOUDFLARE}/api/v2/scheduled-maintenances/upcoming.json`,
+      ]);
+      expect(noSince.payload.upstreamCeiling).toBe(50);
+      expect(noSince.payload.maintenanceCeiling).toBe(50);
+
+      // With since: merged active maintenance enters history dedup AND upcomingCovered lifts maintenanceCeiling.
+      const withSince = await call({
+        vendor: 'cloudflare',
+        filter: 'all',
+        since: '2026-12-01',
+        limit: 50,
+      });
+      expect(withSince.payload).not.toHaveProperty('upstreamCeiling');
+      expect(withSince.payload).not.toHaveProperty('maintenanceCeiling');
+      const activeRows = withSince.payload.incidents.filter((i) => i.id === 'yfe6p1scre3y');
+      expect(activeRows).toHaveLength(1);
+      expect(activeRows[0]!.source).toBe('api');
+      // Verify the archive page was parsed cleanly and non-duplicate archive records survived.
+      const withSinceAll = await call({
+        vendor: 'cloudflare',
+        filter: 'all',
+        since: '2026-12-01',
+        match: 'histmaint999',
+        limit: 50,
+      });
+      expect(withSinceAll.payload.incidents).toEqual([]);
+      const withSinceHist = await call({
+        vendor: 'cloudflare',
+        filter: 'all',
+        since: '2026-12-01',
+        match: 'Completed history maintenance',
+        limit: 50,
+      });
+      expect(withSinceHist.payload.incidents.map((i) => [i.id, i.source])).toEqual([
+        ['histmaint999', 'history'],
+      ]);
+    });
+
+    it('filter "resolved" with since skips upcoming.json and active.json even when scheduled-maintenances.json hits 50', async () => {
+      const cfInc = fixture('cloudflare-incidents.json') as StatuspageIncidentsResponse;
+      http.route(
+        { match: `${CLOUDFLARE}/api/v2/incidents.json`, respond: () => Response.json(cfInc) },
+        {
+          match: `${CLOUDFLARE}/api/v2/scheduled-maintenances.json`,
+          respond: () => Response.json({ page: cfInc.page, scheduled_maintenances: future50() }),
+        },
+        {
+          match: `${CLOUDFLARE}/history.json?page=1`,
+          respond: () => Response.json({ start_time: '2026-10-01T00:00:00Z', months: [] }),
+        },
+      );
+
+      const resolved = await call({
+        vendor: 'cloudflare',
+        filter: 'resolved',
+        since: '2026-12-01',
+        limit: 50,
+      });
+      expect(resolved.result.isError).toBeFalsy();
+      expect(requested().some((u) => /unresolved|upcoming|active\.json/.test(u))).toBe(false);
+    });
+
+    it('upcomingCovered truth table: empty/overlapping upcoming lifts ceiling with since; zero-overlap or secondary failure keeps warning and never lifts', async () => {
+      const primary = future50(); // starts 2026-12-16 (> now 2026-12-13)
+      const cfInc = fixture('cloudflare-incidents.json') as StatuspageIncidentsResponse;
+      const nonOverlapping = makeFutureWindow(
+        900,
+        '2026-12-14T07:00:00.000Z',
+        '2026-12-13T00:00:00.000Z',
+      );
+      const setup = (
+        upcomingRespond: () => Response,
+        activeRespond: () => Response = () =>
+          Response.json({ page: cfInc.page, scheduled_maintenances: [] }),
+        primaryList = primary,
+      ) => {
+        http.reset();
+        http.route(
+          { match: `${CLOUDFLARE}/api/v2/incidents.json`, respond: () => Response.json(cfInc) },
+          {
+            match: `${CLOUDFLARE}/api/v2/incidents/unresolved.json`,
+            respond: () => Response.json({ page: cfInc.page, incidents: [] }),
+          },
+          {
+            match: `${CLOUDFLARE}/api/v2/scheduled-maintenances.json`,
+            respond: () => Response.json({ page: cfInc.page, scheduled_maintenances: primaryList }),
+          },
+          {
+            match: `${CLOUDFLARE}/api/v2/scheduled-maintenances/upcoming.json`,
+            respond: upcomingRespond,
+          },
+          {
+            match: `${CLOUDFLARE}/api/v2/scheduled-maintenances/active.json`,
+            respond: activeRespond,
+          },
+          {
+            match: `${CLOUDFLARE}/history.json?page=1`,
+            respond: () => Response.json({ start_time: '2026-10-01T00:00:00Z', months: [] }),
+          },
+        );
+      };
+
+      // 1. All-future primary + empty upcoming.json + healthy active.json -> upcomingCovered = true.
+      setup(() => Response.json({ page: cfInc.page, scheduled_maintenances: [] }));
+      const emptySched = await call({ vendor: 'cloudflare', filter: 'scheduled', limit: 50 });
+      expect(emptySched.payload.maintenanceCeiling).toBe(50);
+      expect(emptySched.payload.notice).not.toContain('upcoming ones included');
+      const emptySince = await call({
+        vendor: 'cloudflare',
+        filter: 'all',
+        since: '2026-12-01',
+        limit: 50,
+      });
+      expect(emptySince.payload).not.toHaveProperty('maintenanceCeiling');
+
+      // 2. All-future primary + non-overlapping upcoming.json -> upcomingCovered = false.
+      setup(() => Response.json({ page: cfInc.page, scheduled_maintenances: [nonOverlapping] }));
+      const gapSched = await call({ vendor: 'cloudflare', filter: 'scheduled', limit: 50 });
+      expect(gapSched.payload.maintenanceCeiling).toBe(50);
+      expect(gapSched.payload.notice).toContain('upcoming ones included');
+      const gapSince = await call({
+        vendor: 'cloudflare',
+        filter: 'all',
+        since: '2026-12-01',
+        limit: 50,
+      });
+      expect(gapSince.payload.maintenanceCeiling).toBe(50);
+      expect(gapSince.payload.notice).toContain('upcoming windows starting before');
+
+      // 3. Primary starting <= now + active.json fails (503) -> upcomingCovered = false (never lifts!).
+      const startedPrimary = [...primary];
+      startedPrimary[49] = makeFutureWindow(
+        1,
+        '2026-12-10T00:00:00.000Z',
+        '2026-12-01T00:00:00.000Z',
+      );
+      setup(
+        () => Response.json({ page: cfInc.page, scheduled_maintenances: [] }),
+        () => new Response(null, { status: 503 }),
+        startedPrimary,
+      );
+      const actFailSched = await call({ vendor: 'cloudflare', filter: 'scheduled', limit: 50 });
+      expect(actFailSched.payload.maintenanceCeiling).toBe(50);
+      expect(actFailSched.payload.notice).toContain('upcoming ones included');
+      expect(actFailSched.payload.notice).toContain(
+        "The vendor's active-maintenance feed could not be read",
+      );
+      expect(actFailSched.text).toContain(actFailSched.payload.notice!);
+      const actFailSince = await call({
+        vendor: 'cloudflare',
+        filter: 'all',
+        since: '2026-12-01',
+        limit: 50,
+      });
+      expect(actFailSince.payload.maintenanceCeiling).toBe(50);
+    });
+
+    it('degrades on 404/5xx/bad-JSON secondary maintenance failures (raw URL 404 never throws statuspage_not_found) and aborts on cancel', async () => {
+      const rawUrl = 'https://status.custom-sp.example';
+      const primary = future50();
+
+      // Raw URL: primary 200 (50 windows), upcoming 404, active 404 -> succeeds, discloses both failed feeds.
+      http.route(
+        {
+          match: `${rawUrl}/api/v2/scheduled-maintenances.json`,
+          respond: () =>
+            Response.json({
+              page: CLOUDFLARE_UNRESOLVED_CAPTURE.page,
+              scheduled_maintenances: primary,
+            }),
+        },
+        {
+          match: `${rawUrl}/api/v2/scheduled-maintenances/upcoming.json`,
+          respond: () => new Response('Not Found', { status: 404 }),
+        },
+        {
+          match: `${rawUrl}/api/v2/scheduled-maintenances/active.json`,
+          respond: () => new Response('Not Found', { status: 404 }),
+        },
+      );
+      const rawDegraded = await call({ vendor: rawUrl, filter: 'scheduled', limit: 50 });
+      expect(rawDegraded.result.isError).toBeFalsy();
+      expect(rawDegraded.payload.total_returned).toBe(50);
+      expect(rawDegraded.payload.maintenanceCeiling).toBe(50);
+      expect(rawDegraded.payload.notice).toContain(
+        "The vendor's upcoming and active maintenance feeds could not be read",
+      );
+
+      // Registry vendor: upcoming bad shape, active survives -> active window still returned + upcoming failure disclosed.
+      http.reset();
+      http.route(
+        {
+          match: `${CLOUDFLARE}/api/v2/scheduled-maintenances.json`,
+          respond: () =>
+            Response.json({
+              page: CLOUDFLARE_UNRESOLVED_CAPTURE.page,
+              scheduled_maintenances: primary,
+            }),
+        },
+        {
+          match: `${CLOUDFLARE}/api/v2/scheduled-maintenances/upcoming.json`,
+          respond: () => Response.json({ unexpected: true }),
+        },
+        {
+          match: `${CLOUDFLARE}/api/v2/scheduled-maintenances/active.json`,
+          respond: () => Response.json(CLOUDFLARE_ACTIVE_MAINTENANCE_CAPTURE),
+        },
+      );
+      const partialSurvive = await call({ vendor: 'cloudflare', filter: 'scheduled', limit: 10 });
+      expect(partialSurvive.payload.incidents[0]!.id).toBe('yfe6p1scre3y');
+      expect(partialSurvive.payload.notice).toContain(
+        "The vendor's upcoming-maintenance feed could not be read",
+      );
+
+      // Caller cancellation while secondary upcoming.json is in flight aborts immediately.
+      http.reset();
+      const caller = new AbortController();
+      const cancelReason = new Error('cancelled during upcoming');
+      http.route(
+        {
+          match: `${CLOUDFLARE}/api/v2/scheduled-maintenances.json`,
+          respond: () =>
+            Response.json({
+              page: CLOUDFLARE_UNRESOLVED_CAPTURE.page,
+              scheduled_maintenances: primary,
+            }),
+        },
+        {
+          match: `${CLOUDFLARE}/api/v2/scheduled-maintenances/upcoming.json`,
+          respond: (req) => {
+            caller.abort(cancelReason);
+            return new Promise<Response>((_resolve, reject) => {
+              if (req.signal.aborted) reject(req.signal.reason);
+              else
+                req.signal.addEventListener('abort', () => reject(req.signal.reason), {
+                  once: true,
+                });
+            });
+          },
+        },
+        {
+          match: `${CLOUDFLARE}/api/v2/scheduled-maintenances/active.json`,
+          respond: () => Response.json(CLOUDFLARE_ACTIVE_MAINTENANCE_CAPTURE),
+        },
+      );
+      const ctx = createMockContext({ errors: devopsGetIncidents.errors, signal: caller.signal });
+      const err = await Promise.resolve(
+        devopsGetIncidents.handler(
+          devopsGetIncidents.input.parse({ vendor: 'cloudflare', filter: 'scheduled' }),
+          ctx,
+        ),
+      ).catch((e: unknown) => e);
+      expect(err).toBe(cancelReason);
+    });
+
+    it('sendgrid uses Twilio unscoped lists for ceiling/overlap, scopes merged windows, and makes 1 summary.json request', async () => {
+      const summary = twilioSummary();
+      const smtp = summary.components.find((c) => c.name === 'SMTP')!;
+      const sms = summary.components.find((c) => c.name === 'SMS, Latin America')!;
+      // 50 all-future Twilio primary windows, NONE touching SendGrid.
+      const twilioPrimary = future50().map((w) => ({ ...w, components: [sms as never] }));
+      // upcoming.json has 1 SendGrid window + 1 overlapping Twilio carrier window (bridges primary!).
+      const sgUpcoming = {
+        ...makeFutureWindow(700, '2026-12-14T08:00:00.000Z', '2026-12-12T00:00:00.000Z'),
+        id: 'sg-soonest',
+        components: [smtp as never],
+      };
+      const sgActive = {
+        ...CLOUDFLARE_ACTIVE_MAINTENANCE_CAPTURE.scheduled_maintenances[0]!,
+        id: 'sg-active',
+        components: [smtp as never],
+      };
+      http.route(
+        { match: `${TWILIO}/api/v2/summary.json`, respond: () => Response.json(summary) },
+        {
+          match: `${TWILIO}/api/v2/scheduled-maintenances.json`,
+          respond: () =>
+            Response.json({ page: summary.page, scheduled_maintenances: twilioPrimary }),
+        },
+        {
+          match: `${TWILIO}/api/v2/scheduled-maintenances/upcoming.json`,
+          respond: () =>
+            Response.json({
+              page: summary.page,
+              scheduled_maintenances: [sgUpcoming, twilioPrimary[0]!],
+            }),
+        },
+        {
+          match: `${TWILIO}/api/v2/scheduled-maintenances/active.json`,
+          respond: () => Response.json({ page: summary.page, scheduled_maintenances: [sgActive] }),
+        },
+      );
+
+      const sg = await call({ vendor: 'sendgrid', filter: 'scheduled', limit: 50 });
+      expect(sg.payload.incidents.map((i) => i.id)).toEqual(['sg-active', 'sg-soonest']);
+      expect(sg.payload.maintenanceCeiling).toBe(50);
+      // Unscoped primary + upcoming overlap covered upcoming windows; sendgrid reads no archive so reach is 'page'.
+      expect(sg.payload.notice).not.toContain('upcoming ones included');
+      expect(requested().filter((u) => u.endsWith('/summary.json'))).toHaveLength(1);
+    });
+
+    it('non-Statuspage backends remain unchanged (Slack 50-record cap still uses /history only)', async () => {
+      const slack50 = Array.from({ length: 50 }, (_, i) => ({
+        id: i + 1,
+        date_created: '2026-12-10T00:00:00Z',
+        date_updated: '2026-12-10T01:00:00Z',
+        title: `Slack issue ${i + 1}`,
+        type: 'incident',
+        status: 'resolved',
+        url: `https://status.slack.com/2026-12/${i + 1}`,
+        services: ['Messaging'],
+        notes: [],
+      }));
+      http.route({
+        match: 'https://status.slack.com/api/v2.0.0/history',
+        respond: () => Response.json(slack50),
+      });
+
+      const slackActive = await call({ vendor: 'slack', filter: 'active' });
+      expect(slackActive.payload.incidents).toEqual([]);
+      expect(slackActive.payload.upstreamCeiling).toBe(50);
+      expect(requested()).toEqual(['https://status.slack.com/api/v2.0.0/history']);
+    });
+  });
+
+  describe('display-name and spaced-spelling resolution, slug output, and format heading (#112)', () => {
+    it('resolves "Amazon Web Services" and "Cloud Flare", exposes canonical slug, and renders slug in heading', async () => {
+      const awsMod = await import('@/services/status-adapters/aws-adapter.js');
+      const actualAws = await vi.importActual<
+        typeof import('@/services/status-adapters/aws-adapter.js')
+      >('@/services/status-adapters/aws-adapter.js');
+      vi.mocked(awsMod.fetchAwsIncidents).mockImplementation(actualAws.fetchAwsIncidents);
+
+      http.route(
+        {
+          match: 'https://health.aws.amazon.com/public/currentevents',
+          respond: () => new Response(Buffer.from('[]', 'utf16le')),
+        },
+        {
+          match: `${CLOUDFLARE}/api/v2/incidents/unresolved.json`,
+          respond: () =>
+            Response.json({
+              page: {
+                id: 'cf',
+                name: 'Cloudflare',
+                time_zone: 'UTC',
+                updated_at: '2026-12-13T17:00:00Z',
+                url: CLOUDFLARE,
+              },
+              incidents: [],
+            }),
+        },
+      );
+
+      const aws = await call({ vendor: 'Amazon Web Services', filter: 'active' });
+      expect(aws.result.isError).toBeFalsy();
+      const awsOut = devopsGetIncidents.output.parse(aws.result.structuredContent);
+      expect(awsOut.vendor).toBe('Amazon Web Services');
+      expect(awsOut.slug).toBe('aws');
+      expect(aws.text.split('\n')[0]).toBe(
+        '## Amazon Web Services (Amazon Web Services → aws) — 0 incidents',
+      );
+
+      const cf = await call({ vendor: 'Cloud Flare', filter: 'active' });
+      expect(cf.result.isError).toBeFalsy();
+      const cfOut = devopsGetIncidents.output.parse(cf.result.structuredContent);
+      expect(cfOut.vendor).toBe('Cloud Flare');
+      expect(cfOut.slug).toBe('cloudflare');
+      expect(cf.text.split('\n')[0]).toBe('## Cloudflare (Cloud Flare → cloudflare) — 0 incidents');
+    });
+
+    it('reports slug: null on a raw URL and escapes vendor/name in the heading via vendorInline', async () => {
+      const RAW = 'https://status.raw-112.test';
+      http.route({
+        match: `${RAW}/api/v2/incidents/unresolved.json`,
+        respond: () =>
+          Response.json({
+            page: {
+              id: 'r1',
+              name: 'Raw <Page>\n# Forged',
+              time_zone: 'UTC',
+              updated_at: '2026-12-13T17:00:00Z',
+              url: RAW,
+            },
+            incidents: [],
+          }),
+      });
+
+      const raw = await call({ vendor: `${RAW}/?secret=1`, filter: 'active' });
+      expect(raw.result.isError).toBeFalsy();
+      const rawOut = devopsGetIncidents.output.parse(raw.result.structuredContent);
+      expect(rawOut.vendor).toBe(`${RAW}/`);
+      expect(rawOut.slug).toBeNull();
+      expect(raw.text.split('\n')[0]).toBe(`## ${RAW}/ (${RAW}/) — 0 incidents`);
+
+      const formatted = (
+        devopsGetIncidents.format!({
+          vendor: 'aws\n# Injected',
+          slug: null,
+          name: 'Raw <Page>\n# Forged',
+          incidents: [],
+          total_returned: 0,
+          statuspage_url: RAW,
+        })[0] as { text: string }
+      ).text;
+      const lines = formatted.split('\n');
+      expect(lines[0]).toBe('## Raw &lt;Page> # Forged (aws # Injected) — 0 incidents');
+      expect(lines.filter((l) => /^# /.test(l))).toEqual([]);
+    });
+
+    it.each(['cloud', 'Sendinblue', '---', '   ', 'github\n---', 'aws日本語'])(
+      'rejects %j with vendor_not_found',
+      async (bad) => {
+        const res = await call({ vendor: bad });
+        expect(res.result.isError).toBe(true);
+        expect(res.result.structuredContent).toMatchObject({
+          error: {
+            data: { reason: 'vendor_not_found' },
+          },
+        });
+      },
+    );
   });
 });

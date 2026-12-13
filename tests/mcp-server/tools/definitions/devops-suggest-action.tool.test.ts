@@ -286,6 +286,47 @@ describe('devopsSuggestAction', () => {
         args: { query: 'cloud' },
       });
     });
+
+    it('resolves spaced and punctuated spellings while echoing input.vendor verbatim (#112)', async () => {
+      const ctx = createMockContext();
+      const cf = await devopsSuggestAction.handler(
+        devopsSuggestAction.input.parse({ vendor: 'Cloud Flare' }),
+        ctx,
+      );
+      expect(cf.vendor).toBe('Cloud Flare');
+      expect(cf.vendor_category).toBe('cdn-edge');
+      expect(cf.nextToolSuggestions[0]).toMatchObject({
+        toolName: 'devops_get_incidents',
+        args: { vendor: 'cloudflare' },
+      });
+
+      const fly = await devopsSuggestAction.handler(
+        devopsSuggestAction.input.parse({ vendor: 'Fly.io' }),
+        ctx,
+      );
+      expect(fly.vendor).toBe('Fly.io');
+      expect(fly.vendor_category).toBe('dev-platform');
+      expect(fly.nextToolSuggestions[0]).toMatchObject({
+        toolName: 'devops_get_incidents',
+        args: { vendor: 'fly-io' },
+      });
+    });
+
+    it('routes partial names, control-char strings, punctuation-only, and non-ASCII extras to devops_list_vendors (#112)', async () => {
+      const ctx = createMockContext();
+      for (const bad of ['Sendinblue', '---', '   ', 'github\n---', 'aws日本語']) {
+        const result = await devopsSuggestAction.handler(
+          devopsSuggestAction.input.parse({ vendor: bad }),
+          ctx,
+        );
+        expect(result.vendor, bad).toBe(bad);
+        expect(result.vendor_category, bad).toBeNull();
+        expect(result.nextToolSuggestions[0], bad).toMatchObject({
+          toolName: 'devops_list_vendors',
+          args: { query: bad.trim() },
+        });
+      }
+    });
   });
 
   /**

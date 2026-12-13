@@ -8,6 +8,17 @@ import { VENDOR_REGISTRY, type VendorApiType, type VendorEntry } from '@/data/ve
 /** Regex matching a raw URL (starts with http:// or https://). */
 const URL_RE = /^https?:\/\//i;
 
+/** Strip everything outside Unicode letters and digits — linear-time, keeps non-ASCII letters intact. */
+const NON_ALNUM_RE = /[^\p{L}\p{N}]/gu;
+
+/** Control characters (C0 U+0000–U+001F, DEL U+007F, C1 U+0080–U+009F) rejected after trimming. */
+const CONTROL_CHAR_RE = /\p{Cc}/u;
+
+/** Normalize a vendor slug or display name to its compacted alphanumeric lookup key. */
+export function compactVendorKey(value: string): string {
+  return value.toLowerCase().replace(NON_ALNUM_RE, '');
+}
+
 /**
  * Backends whose status page serves no Statuspage API at all, so a raw URL on one of
  * their hosts can never be read as a Statuspage base. Listed one by one rather than
@@ -55,6 +66,8 @@ export type ResolvedVendor = {
 
 export class VendorRegistryService {
   private readonly bySlug: Map<string, VendorEntry> = new Map();
+  /** Entries keyed by compacted lowercase alphanumeric slug and display name. */
+  private readonly byCompact: Map<string, VendorEntry> = new Map();
   /** Entries keyed by the hostname of their status page, each list in registry order. */
   private readonly byHost: Map<string, VendorEntry[]> = new Map();
   private readonly all: readonly VendorEntry[] = VENDOR_REGISTRY;
@@ -62,6 +75,9 @@ export class VendorRegistryService {
   constructor() {
     for (const entry of VENDOR_REGISTRY) {
       this.bySlug.set(entry.slug.toLowerCase(), entry);
+      for (const key of new Set([compactVendorKey(entry.slug), compactVendorKey(entry.name)])) {
+        if (key.length > 0) this.byCompact.set(key, entry);
+      }
       const host = new URL(entry.statuspage_url).hostname;
       this.byHost.set(host, [...(this.byHost.get(host) ?? []), entry]);
     }
@@ -79,14 +95,14 @@ export class VendorRegistryService {
 
   /**
    * Resolve a vendor input to a status endpoint target.
-   * Input may be a slug ("github") or a raw Atlassian Statuspage base URL —
-   * raw URLs always resolve as api_type 'statuspage', at their origin and path: the
-   * userinfo, query, and fragment are dropped before anything is fetched, echoed, or
+   * Input may be a registry slug ("github"), display name ("Amazon Web Services"),
+   * spaced/punctuated spelling ("Cloud Flare", "Fly.io"), or a raw Atlassian Statuspage
+   * base URL — raw URLs always resolve as api_type 'statuspage', at their origin and path:
+   * the userinfo, query, and fragment are dropped before anything is fetched, echoed, or
    * logged. Returns null when not found and not a parseable URL.
    */
   resolve(input: string): ResolvedVendor | null {
-    const lower = input.trim().toLowerCase();
-    const entry = this.bySlug.get(lower);
+    const entry = this.getBySlugOrName(input);
     if (entry) {
       const base = {
         url: entry.statuspage_url,
@@ -130,20 +146,20 @@ export class VendorRegistryService {
   }
 
   /**
-   * Resolve a slug or display name to its registry entry. Layered lookup: exact slug
-   * (case-insensitive), the whitespace-hyphenated form of the input, then an exact
-   * case-insensitive match against the display name. Returns undefined when nothing
-   * matches — deliberately avoids the substring search() path so an ambiguous word
-   * (e.g. "cloud", which appears in "Redis Cloud", "Grafana Cloud") never resolves to
-   * an arbitrary first hit.
+   * Resolve a slug, display name, or compacted spelling to its registry entry.
+   * Layered lookup: exact slug (trimmed, case-insensitive), then compacted slug or display
+   * name stripping case and non-alphanumeric Unicode characters (`[^\p{L}\p{N}]`). Inputs
+   * containing control characters after trimming or compacting to empty are rejected.
+   * Deliberately avoids substring search so ambiguous words (e.g. "cloud", "Sendinblue")
+   * never resolve to an arbitrary hit.
    */
   getBySlugOrName(input: string): VendorEntry | undefined {
     const trimmed = input.trim();
-    const bySlug =
-      this.getBySlug(trimmed) ?? this.getBySlug(trimmed.toLowerCase().replace(/\s+/g, '-'));
-    if (bySlug) return bySlug;
-    const lowerName = trimmed.toLowerCase();
-    return this.all.find((v) => v.name.toLowerCase() === lowerName);
+    const exact = this.bySlug.get(trimmed.toLowerCase());
+    if (exact) return exact;
+    if (CONTROL_CHAR_RE.test(trimmed)) return undefined;
+    const key = compactVendorKey(trimmed);
+    return key.length > 0 ? this.byCompact.get(key) : undefined;
   }
 
   /**

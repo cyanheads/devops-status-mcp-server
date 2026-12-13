@@ -1230,6 +1230,7 @@ describe('devopsStatusCheck', () => {
     function rated(indicator: Indicator, impacts: readonly Indicator[]): VendorResult {
       return {
         vendor: 'example',
+        slug: 'example',
         name: 'Example',
         indicator,
         description: `Example is ${indicator}`,
@@ -2908,6 +2909,7 @@ describe('devopsStatusCheck', () => {
   describe('vendor text in content[] (#63)', () => {
     const vendor = {
       vendor: 'example',
+      slug: 'example',
       name: 'Example <Status>\n## Forged',
       indicator: 'major' as const,
       description: 'Partial outage &amp; <b>degraded</b>',
@@ -3463,4 +3465,198 @@ describe('devopsStatusCheck: caller cancellation (#105)', () => {
       error: { code: JsonRpcErrorCode.RequestCancelled, message: 'caller cancelled' },
     });
   });
+});
+
+describe('display-name and spaced-spelling resolution, slug field, and format heading (#112)', () => {
+  const http = createFetchMock();
+  const CLOUDFLARE_SUMMARY: StatuspageSummaryResponse = {
+    page: {
+      id: 'cf1',
+      name: 'Cloudflare',
+      time_zone: 'UTC',
+      updated_at: '2026-12-13T17:00:00Z',
+      url: 'https://www.cloudflarestatus.com',
+    },
+    status: { indicator: 'minor', description: 'Minor Service Outage' },
+    components: [
+      {
+        id: 'c1',
+        name: 'DNS',
+        status: 'degraded_performance',
+        description: null,
+        group: false,
+        group_id: null,
+        only_show_if_degraded: false,
+        position: 1,
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-12-13T17:00:00Z',
+      },
+    ],
+    incidents: [
+      {
+        id: 'inc-cf-1',
+        page_id: 'cf1',
+        name: 'DNS latency',
+        impact: 'minor',
+        status: 'investigating',
+        created_at: '2026-12-13T16:50:00Z',
+        started_at: '2026-12-13T16:50:00Z',
+        monitoring_at: null,
+        resolved_at: null,
+        shortlink: 'https://stspg.io/cf1',
+        components: [
+          {
+            id: 'c1',
+            name: 'DNS',
+            status: 'degraded_performance',
+            position: 1,
+            created_at: '2026-01-01T00:00:00Z',
+            updated_at: '2026-12-13T17:00:00Z',
+          },
+        ],
+        incident_updates: [
+          {
+            id: 'u1',
+            status: 'investigating',
+            body: 'Investigating DNS latency.',
+            created_at: '2026-12-13T16:55:00Z',
+            display_at: '2026-12-13T16:55:00Z',
+            affected_components: null,
+          },
+        ],
+      },
+    ],
+    scheduled_maintenances: [],
+  };
+
+  beforeEach(async () => {
+    const { _mockFetchSummary } = (await import(
+      '@/services/statuspage/statuspage-service.js'
+    )) as unknown as { _mockFetchSummary: ReturnType<typeof vi.fn> };
+    _mockFetchSummary.mockReset();
+    http.reset();
+    http.install();
+  });
+
+  afterEach(() => {
+    http.restore();
+  });
+
+  it('resolves display names and spaced spellings, populates slug on succeeded/failed/raw/unresolved rows, and emits canonical nextToolSuggestions', async () => {
+    const { _mockFetchSummary } = (await import(
+      '@/services/statuspage/statuspage-service.js'
+    )) as unknown as { _mockFetchSummary: ReturnType<typeof vi.fn> };
+    _mockFetchSummary.mockImplementation(async (baseUrl: string) => {
+      if (baseUrl === 'https://www.cloudflarestatus.com') {
+        return { data: CLOUDFLARE_SUMMARY, cached: false };
+      }
+      if (baseUrl === 'https://www.githubstatus.com') {
+        throw serviceUnavailable('HTTP 503 from https://www.githubstatus.com/api/v2/summary.json', {
+          reason: 'statuspage_unavailable',
+          url: 'https://www.githubstatus.com/api/v2/summary.json',
+          status: 503,
+        });
+      }
+      return {
+        data: {
+          ...ALL_OPERATIONAL,
+          page: { ...ALL_OPERATIONAL.page, name: 'Custom Status', url: baseUrl },
+        },
+        cached: false,
+      };
+    });
+    // AWS adapter reads UTF-16 currentevents; serve an active event to verify canonical slug suggestion too.
+    http.route({
+      match: 'https://health.aws.amazon.com/public/currentevents',
+      respond: () =>
+        new Response(
+          Buffer.from(
+            JSON.stringify([
+              {
+                arn: 'arn:aws:health:us-east-1::event/S3/AWS_S3_OPERATIONAL_ISSUE/1',
+                service: 's3-us-east-1',
+                service_name: 'Amazon Simple Storage Service (N. Virginia)',
+                region_name: 'N. Virginia',
+                summary: 'Elevated error rates',
+                date: String(Math.floor(Date.UTC(2026, 11, 13, 16, 0, 0) / 1000)),
+                status: '2',
+                event_log: [
+                  {
+                    message: 'Investigating S3 errors',
+                    status: '2',
+                    summary: 'Elevated error rates',
+                    timestamp: String(Math.floor(Date.UTC(2026, 11, 13, 16, 5, 0) / 1000)),
+                  },
+                ],
+              },
+            ]),
+            'utf16le',
+          ),
+        ),
+    });
+
+    const call = await runToolContract(devopsStatusCheck, {
+      vendors: [
+        'Amazon Web Services',
+        'Cloud Flare',
+        'GitHub',
+        'https://status.example.test',
+        'bad\n# Forged',
+      ],
+    });
+
+    expect(call.isError).toBeFalsy();
+    const parsed = devopsStatusCheck.output.parse(call.structuredContent);
+    expect(
+      parsed.results.map((r) => ({ vendor: r.vendor, slug: r.slug, errored: Boolean(r.error) })),
+    ).toEqual([
+      { vendor: 'Amazon Web Services', slug: 'aws', errored: false },
+      { vendor: 'Cloud Flare', slug: 'cloudflare', errored: false },
+      // Fetch-failed registry row still carries its canonical slug.
+      { vendor: 'GitHub', slug: 'github', errored: true },
+      // Raw URL reports slug: null.
+      { vendor: 'https://status.example.test', slug: null, errored: false },
+      // Unresolved input reports slug: null.
+      { vendor: 'bad\n# Forged', slug: null, errored: true },
+    ]);
+
+    expect(parsed.nextToolSuggestions.map((s) => s.args.vendor)).toEqual(['aws', 'cloudflare']);
+
+    const text = call.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+    const lines = text.split('\n');
+    expect(lines).toContain('### ⚠️ Amazon Web Services (Amazon Web Services → aws)');
+    expect(lines).toContain('### ⚠️ Cloudflare (Cloud Flare → cloudflare)');
+    expect(lines).toContain('### ❓ GitHub (GitHub → github)');
+    expect(lines).toContain('### ✅ Custom Status (https://status.example.test)');
+    // Unresolved input with newline is flattened by vendorInline and cannot inject a heading.
+    expect(lines).toContain('### ❓ bad # Forged (bad # Forged)');
+    expect(lines.filter((l) => /^# /.test(l))).toEqual([]);
+  });
+
+  it('keeps slug-identical headings unchanged and leaves out arrow noise when vendor === slug', async () => {
+    const { _mockFetchSummary } = (await import(
+      '@/services/statuspage/statuspage-service.js'
+    )) as unknown as { _mockFetchSummary: ReturnType<typeof vi.fn> };
+    _mockFetchSummary.mockResolvedValue({ data: ALL_OPERATIONAL, cached: false });
+
+    const call = await runToolContract(devopsStatusCheck, { vendors: ['github'] });
+    expect(call.isError).toBeFalsy();
+    const parsed = devopsStatusCheck.output.parse(call.structuredContent);
+    expect(parsed.results[0]).toMatchObject({ vendor: 'github', slug: 'github' });
+    const text = call.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+    expect(text.split('\n')).toContain('### ✅ GitHub (github)');
+  });
+
+  it.each(['cloud', 'Sendinblue', '---', '   ', 'github\n---', 'aws日本語'])(
+    'rejects %j with vendor_not_found',
+    async (bad) => {
+      const call = await runToolContract(devopsStatusCheck, { vendors: [bad] });
+      expect(call.isError).toBe(true);
+      expect(call.structuredContent).toMatchObject({
+        error: {
+          data: { reason: 'vendor_not_found' },
+        },
+      });
+    },
+  );
 });

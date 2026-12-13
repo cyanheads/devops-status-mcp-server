@@ -122,6 +122,20 @@ export class StatuspageService {
     );
   }
 
+  fetchUnresolvedIncidents(
+    baseUrl: string,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<{ data: StatuspageIncidentsResponse; cached: boolean }> {
+    return fetchEndpoint<StatuspageIncidentsResponse>(
+      baseUrl,
+      '/api/v2/incidents/unresolved.json',
+      StatuspageIncidentsResponseSchema,
+      'unresolved incidents',
+      (body) => convertUpdateBodies(body.incidents),
+      options,
+    );
+  }
+
   fetchScheduledMaintenances(
     baseUrl: string,
     options: { signal?: AbortSignal } = {},
@@ -131,6 +145,34 @@ export class StatuspageService {
       '/api/v2/scheduled-maintenances.json',
       StatuspageScheduledMaintenancesResponseSchema,
       'scheduled maintenances',
+      (body) => convertUpdateBodies(body.scheduled_maintenances),
+      options,
+    );
+  }
+
+  fetchUpcomingScheduledMaintenances(
+    baseUrl: string,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<{ data: StatuspageScheduledMaintenancesResponse; cached: boolean }> {
+    return fetchEndpoint<StatuspageScheduledMaintenancesResponse>(
+      baseUrl,
+      '/api/v2/scheduled-maintenances/upcoming.json',
+      StatuspageScheduledMaintenancesResponseSchema,
+      'upcoming scheduled maintenances',
+      (body) => convertUpdateBodies(body.scheduled_maintenances),
+      options,
+    );
+  }
+
+  fetchActiveScheduledMaintenances(
+    baseUrl: string,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<{ data: StatuspageScheduledMaintenancesResponse; cached: boolean }> {
+    return fetchEndpoint<StatuspageScheduledMaintenancesResponse>(
+      baseUrl,
+      '/api/v2/scheduled-maintenances/active.json',
+      StatuspageScheduledMaintenancesResponseSchema,
+      'active scheduled maintenances',
       (body) => convertUpdateBodies(body.scheduled_maintenances),
       options,
     );

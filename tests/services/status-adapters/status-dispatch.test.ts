@@ -12,9 +12,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { VENDOR_REGISTRY } from '@/data/vendor-registry.js';
 import {
   backendHistory,
+  fetchVendorActiveScheduledMaintenances,
   fetchVendorIncidents,
   fetchVendorScheduledMaintenances,
   fetchVendorSummary,
+  fetchVendorUnresolvedIncidents,
+  fetchVendorUpcomingScheduledMaintenances,
   rawTargetRejection,
   vendorHistory,
 } from '@/services/status-adapters/status-dispatch.js';
@@ -634,7 +637,10 @@ describe('component-scoped entry (sendgrid, #54)', () => {
   type FeedPath =
     | '/api/v2/summary.json'
     | '/api/v2/incidents.json'
-    | '/api/v2/scheduled-maintenances.json';
+    | '/api/v2/incidents/unresolved.json'
+    | '/api/v2/scheduled-maintenances.json'
+    | '/api/v2/scheduled-maintenances/upcoming.json'
+    | '/api/v2/scheduled-maintenances/active.json';
 
   function serve(routes: Partial<Record<FeedPath, unknown>>) {
     vi.stubGlobal(
@@ -773,6 +779,75 @@ describe('component-scoped entry (sendgrid, #54)', () => {
     });
     expect(vendorHistory(resolve('twilio'))).toEqual(backendHistory('statuspage'));
   });
+
+  it('scopes secondary Statuspage feeds to SendGrid and reuses scopeIds without re-fetching summary.json (#109, #113)', async () => {
+    const summary = summaryCapture();
+    const sgOpen = openIncident(summary, 'z7l0d6syzdkq', 'minor', [SMTP]);
+    const carrierOpen = openIncident(summary, 'kr49sgynyhk2', 'minor', [SMS_LATAM]);
+    const sgWindow = {
+      ...summary.scheduled_maintenances[0]!,
+      id: 'sg-up',
+      status: 'scheduled',
+      components: [componentRef(summary, SMTP)],
+    };
+    const carrierWindow = {
+      ...summary.scheduled_maintenances[0]!,
+      id: 'tw-up',
+      status: 'scheduled',
+      components: [componentRef(summary, SMS_LATAM)],
+    };
+    const sgActive = {
+      ...summary.scheduled_maintenances[0]!,
+      id: 'sg-act',
+      status: 'in_progress',
+      components: [componentRef(summary, SENDGRID_API)],
+    };
+
+    serve({
+      '/api/v2/summary.json': summary,
+      '/api/v2/incidents/unresolved.json': {
+        page: summary.page,
+        incidents: [carrierOpen, sgOpen],
+      },
+      '/api/v2/scheduled-maintenances.json': {
+        page: summary.page,
+        scheduled_maintenances: [carrierWindow],
+      },
+      '/api/v2/scheduled-maintenances/upcoming.json': {
+        page: summary.page,
+        scheduled_maintenances: [carrierWindow, sgWindow],
+      },
+      '/api/v2/scheduled-maintenances/active.json': {
+        page: summary.page,
+        scheduled_maintenances: [sgActive],
+      },
+    });
+
+    const unresolved = await fetchVendorUnresolvedIncidents(resolve('sendgrid'));
+    expect(unresolved.data.page.name).toBe('SendGrid');
+    expect(unresolved.data.incidents.map((i) => i.id)).toEqual(['z7l0d6syzdkq']);
+    expect(unresolved.upstreamIncidents.map((i) => i.id)).toEqual(['kr49sgynyhk2', 'z7l0d6syzdkq']);
+    expect(fetchedPaths().filter((p) => p === '/api/v2/summary.json')).toHaveLength(1);
+
+    // Passing scopeIds from the primary read avoids any additional summary.json call, even with cacheTtlMs: -1.
+    const primary = await fetchVendorScheduledMaintenances(resolve('sendgrid'));
+    const summaryCallsAfterPrimary = fetchedPaths().filter(
+      (p) => p === '/api/v2/summary.json',
+    ).length;
+    const upcoming = await fetchVendorUpcomingScheduledMaintenances(resolve('sendgrid'), {
+      scopeIds: primary.scopeIds,
+    });
+    const active = await fetchVendorActiveScheduledMaintenances(resolve('sendgrid'), {
+      scopeIds: primary.scopeIds,
+    });
+
+    expect(upcoming.data.scheduled_maintenances.map((m) => m.id)).toEqual(['sg-up']);
+    expect(upcoming.upstreamMaintenances.map((m) => m.id)).toEqual(['tw-up', 'sg-up']);
+    expect(active.data.scheduled_maintenances.map((m) => m.id)).toEqual(['sg-act']);
+    expect(fetchedPaths().filter((p) => p === '/api/v2/summary.json')).toHaveLength(
+      summaryCallsAfterPrimary,
+    );
+  });
 });
 
 /**
@@ -799,10 +874,21 @@ describe('raw URL classification (#103)', () => {
   });
 
   type Read = (vendor: ResolvedVendor) => Promise<unknown>;
-  const READS: Record<'summary' | 'incidents' | 'scheduled-maintenances', Read> = {
+  const READS: Record<
+    | 'summary'
+    | 'incidents'
+    | 'incidents/unresolved'
+    | 'scheduled-maintenances'
+    | 'scheduled-maintenances/upcoming'
+    | 'scheduled-maintenances/active',
+    Read
+  > = {
     summary: fetchVendorSummary,
     incidents: fetchVendorIncidents,
+    'incidents/unresolved': fetchVendorUnresolvedIncidents,
     'scheduled-maintenances': fetchVendorScheduledMaintenances,
+    'scheduled-maintenances/upcoming': fetchVendorUpcomingScheduledMaintenances,
+    'scheduled-maintenances/active': fetchVendorActiveScheduledMaintenances,
   };
 
   /** Read `endpoint` of `base` as a raw URL, every /api/v2/ path answering with `respond`. */
@@ -873,12 +959,25 @@ describe('raw URL classification (#103)', () => {
     },
   );
 
-  it('scheduled-maintenances.json answering 404 stays statuspage_unavailable for its caller to decide', async () => {
-    const err = await failure('scheduled-maintenances', () => new Response(null, { status: 404 }));
-
-    expect(err.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
-    expect(err.data).toMatchObject({ reason: 'statuspage_unavailable', status: 404 });
-  });
+  it.each([
+    'scheduled-maintenances',
+    'incidents/unresolved',
+    'scheduled-maintenances/upcoming',
+    'scheduled-maintenances/active',
+  ] as const)(
+    '%s.json answering 404 or 410 stays statuspage_unavailable for its caller to decide',
+    async (endpoint) => {
+      for (const status of [404, 410]) {
+        http.reset();
+        const err = await failure(endpoint, () => new Response(null, { status }));
+        expect(err.code, `${endpoint} ${status}`).toBe(JsonRpcErrorCode.ServiceUnavailable);
+        expect(err.data, `${endpoint} ${status}`).toMatchObject({
+          reason: 'statuspage_unavailable',
+          status,
+        });
+      }
+    },
+  );
 
   describe('answers an outage or challenge page also gives stay statuspage_unavailable', () => {
     /** Each case with a fragment of the message its own failure branch writes. */
@@ -1073,6 +1172,27 @@ describe("the caller's cancellation (#105)", () => {
       await expect(maintenances).resolves.toMatchObject({ data: { scheduled_maintenances: [] } });
     } else {
       await expect(maintenances).rejects.toBe(reason);
+    }
+    if (target.api_type === 'statuspage') {
+      await expect(fetchVendorUnresolvedIncidents(target, options)).rejects.toBe(reason);
+      await expect(fetchVendorUpcomingScheduledMaintenances(target, options)).rejects.toBe(reason);
+      await expect(fetchVendorActiveScheduledMaintenances(target, options)).rejects.toBe(reason);
+    }
+    expect(vi.mocked(fetch)).not.toHaveBeenCalled();
+  });
+
+  it('rejects non-Statuspage vendors passed to Statuspage-only secondary wrappers', async () => {
+    for (const slug of ['slack', 'openai']) {
+      const target = resolve(slug);
+      await expect(fetchVendorUnresolvedIncidents(target)).rejects.toThrow(
+        /requires a statuspage vendor/,
+      );
+      await expect(fetchVendorUpcomingScheduledMaintenances(target)).rejects.toThrow(
+        /requires a statuspage vendor/,
+      );
+      await expect(fetchVendorActiveScheduledMaintenances(target)).rejects.toThrow(
+        /requires a statuspage vendor/,
+      );
     }
     expect(vi.mocked(fetch)).not.toHaveBeenCalled();
   });
